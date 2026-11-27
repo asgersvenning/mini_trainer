@@ -51,8 +51,10 @@ temporary directory, written once per dataset and removed with it; the pickle ho
 writes kilobytes to the worker instead of megabytes it can read only after its imports, so workers start in parallel.
 
 With ``MT_PHASE_TRACEBACK_SECONDS`` set (opt-in phase-start diagnostics, see ``mini_trainer.trainer``), each iteration
-writes one stderr line per start-up event: iteration started, first shard index read, shuffle buffer filled, first
-batch's samples yielded, each with the wall time and the seconds since the iteration started.
+writes one stderr line per start-up event: iteration started, the plan (samples, reads and a digest of the rows in read
+order, equal across a resume of the same epoch), first shard index read, shuffle buffer filled, first batch's samples
+yielded, each with the wall time and the seconds since the iteration started; and one line when the iteration ends
+(samples, index reads and their time, reads and bytes).
 """
 
 import argparse
@@ -91,6 +93,7 @@ class _StartTrace:
     def __init__(self, split: str, epoch: int, rank: int, worker: int, num_workers: int):
         self.prefix = f"shard trace {split} epoch {epoch} rank {rank} worker {worker}/{num_workers} pid {os.getpid()}"
         self.start, self.index_read = time.monotonic(), False
+        self.index_reads, self.index_seconds, self.reads, self.read_bytes = 0, 0.0, 0, 0
         self.line("iteration started")
 
     def line(self, event: str) -> None:
@@ -186,6 +189,16 @@ class _SideFile(NamedTuple):
     values: tuple
     pid: int
     remove: weakref.finalize
+
+
+def _plan_digest(segments: list[tuple]) -> str:
+    """Short digest of a worker's plan: each read's shard and rows (or row range), in read order."""
+    digest = hashlib.blake2b(digest_size=8)
+    for shard, *rows in segments:
+        digest.update(np.int64(shard).tobytes())
+        for part in rows:
+            digest.update(np.asarray(part, dtype=np.int64).tobytes())
+    return digest.hexdigest()
 
 
 def _remove_side_file(path: str, pid: int) -> None:
@@ -411,6 +424,8 @@ class ShardDataset(IterableDataset):
         if self.train and self.draw_order != "spread":  # spread: rounds keep their order (shards mixed within, below)
             order = rng.permutation(len(segments))
             segments, sizes = [segments[i] for i in order], [sizes[i] for i in order]
+        if self._trace is not None:
+            self._trace.line(f"plan: {sum(sizes):,} samples in {len(segments):,} shard reads, digest {_plan_digest(segments)}")
         expected, seen, buffer = sum(sizes), 0, []
         for segment in segments:
             for sample in read(*segment):
@@ -429,6 +444,12 @@ class ShardDataset(IterableDataset):
             yield self._decode(self._pop(buffer, rng))
         if seen != expected:
             raise ShardError(f"Worker {worker} of rank {self.rank} produced {seen} samples, its plan holds {expected}.")
+        if self._trace is not None:
+            t = self._trace
+            t.line(
+                f"iteration done: {seen:,} samples (plan {expected:,}), {t.index_reads:,} index reads in {t.index_seconds:.1f} s, "
+                f"{t.reads:,} reads of {t.read_bytes / 1e9:.2f} GB"
+            )
 
     def spread_stream(self, real_epoch: int) -> tuple[np.ndarray, np.ndarray]:
         """``(shard, row)`` of every draw of a real epoch, in the spread order (one uniform permutation)."""
@@ -511,6 +532,9 @@ class ShardDataset(IterableDataset):
                     raise ShardError(f"Cannot read {length} bytes at {base} of {path}: {e}") from e
                 if len(chunk) != length:
                     raise ShardError(f"{path}: short read at byte {base} ({len(chunk)} of {length}).")
+                if self._trace is not None:
+                    self._trace.reads += 1
+                    self._trace.read_bytes += length
                 view = memoryview(chunk)
                 for r in rows[i:j]:
                     yield self._sample(view, base, index, r, path), index["labels"][r], index["key"][r], path
@@ -572,12 +596,16 @@ class ShardDataset(IterableDataset):
 
     def _index(self, position: int) -> dict:
         """Load and validate the sidecar index of one shard (the first one timed under the opt-in start trace)."""
-        if self._trace is None or self._trace.index_read:
+        if self._trace is None:
             return self._read_index(position)
         started = time.monotonic()
         index = self._read_index(position)
-        self._trace.index_read = True
-        self._trace.line(f"first shard index ({self.shards[position]['name']}) read in {time.monotonic() - started:.2f} s")
+        elapsed = time.monotonic() - started
+        self._trace.index_reads += 1
+        self._trace.index_seconds += elapsed
+        if not self._trace.index_read:
+            self._trace.index_read = True
+            self._trace.line(f"first shard index ({self.shards[position]['name']}) read in {elapsed:.2f} s")
         return index
 
     def _read_index(self, position: int) -> dict:
@@ -652,6 +680,9 @@ class ShardDataset(IterableDataset):
                     raise ShardError(f"Cannot read {length} bytes at {base} of {path}: {e}") from e
                 if len(chunk) != length:
                     raise ShardError(f"{path}: short read at byte {base} ({len(chunk)} of {length}).")
+                if self._trace is not None:
+                    self._trace.reads += 1
+                    self._trace.read_bytes += length
                 view = memoryview(chunk)
                 for k in range(i, j):
                     yield self._sample(view, base, index, k, path), index["labels"][k], index["key"][k], path

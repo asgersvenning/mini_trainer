@@ -156,8 +156,9 @@ def test_start_trace_logs_each_start_up_event_once_and_changes_no_sample(tmp_pat
     assert [y.tolist() for _, y in dataset(root, batch_size=4, shuffle_buffer=4)] == plain
     lines = capfd.readouterr().err.splitlines()
     events = [line.split(": ", 1)[1].rsplit(" (+", 1)[0] for line in lines]
-    assert [e.split(" (")[0].split(" read")[0] for e in events] == [
-        "iteration started", "first shard index", "shuffle buffer filled", "first batch's 4 samples yielded"
+    assert [e.split(" (")[0].split(" read")[0].split(":")[0] for e in events] == [
+        "iteration started", "plan", "first shard index", "shuffle buffer filled", "first batch's 4 samples yielded",
+        "iteration done",
     ]  # fmt: skip
     assert all("shard trace train epoch 0 rank 0 worker 0/1" in line for line in lines)
     list(dataset(root, "val", batch_size=4, train=False))

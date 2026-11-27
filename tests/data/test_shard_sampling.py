@@ -225,3 +225,27 @@ def test_read_gap_splits_chunks_without_changing_the_samples(tmp_path, monkeypat
     calls.clear()
     split = [key for _, _, key, _ in ds._read_rows(0, rows, max_gap=0)]
     assert merged == split and n_merged == 1 and len(calls) == 4  # the repeated row shares its read
+
+
+def trace_lines(ds, epoch, capfd):
+    """The opt-in trace's plan and end lines of one single-process iteration of ``epoch``."""
+    labels_of(ds, epoch)
+    lines = capfd.readouterr().err.splitlines()
+    plan = [line.split("plan: ", 1)[1].rsplit(" (+", 1)[0] for line in lines if "plan: " in line]
+    done = [line.split("iteration done: ", 1)[1].rsplit(" (+", 1)[0] for line in lines if "iteration done: " in line]
+    return plan, done
+
+
+@pytest.mark.parametrize("order", ["shard", "spread"])
+def test_trace_digest_repeats_for_a_resumed_epoch_and_counts_the_reads(tmp_path, monkeypatch, capfd, order):
+    root = build_skewed(tmp_path / "s")
+    monkeypatch.setenv("MT_PHASE_TRACEBACK_SECONDS", "10")
+    first = trace_lines(make(root, 0.5, batch_size=4, draw_order=order), 1, capfd)
+    resumed = trace_lines(make(root, 0.5, batch_size=4, draw_order=order), 1, capfd)  # a new process resuming epoch 1
+    other = trace_lines(make(root, 0.5, batch_size=4, draw_order=order), 2, capfd)
+    assert first == resumed and len(first[0]) == len(first[1]) == 1
+    assert first[0] != other[0]
+    n = len(make(root, 0.5, batch_size=4, draw_order=order))
+    samples, reads = first[1][0].split(" samples (plan ")[0], first[1][0].split(", ")[-1]
+    assert int(samples.replace(",", "")) == n and f"(plan {n:,})" in first[1][0]
+    assert int(reads.split(" reads")[0].replace(",", "")) > 0
