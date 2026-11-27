@@ -32,6 +32,16 @@ shard: ``(seed, real epoch)`` fixes how many draws each shard receives (multinom
 replace the shard sizes in the epoch plan, so ranks, workers and virtual epochs take disjoint parts of one global draw
 and a resumed epoch replays it. Not combined with ``extra``.
 
+``draw_order="spread"`` (opt-in, with ``class_sampling_power``) keeps those draws but orders them as one uniform
+permutation of the real epoch's whole draw, seeded by ``(seed, real epoch)``, instead of shard by shard: a repeated
+sample's copies then land at independent points of the epoch, as with a global weighted sampler, rather than within
+one worker's shuffle buffer (by default they are adjacent in their shard's draw and leave the buffer within about
+two thousand of that worker's samples). Each worker reads its contiguous part of the permuted stream in consecutive
+rounds of ``spread_round`` samples (default 16 buffers); within a round its rows are read grouped by shard (one index
+read per shard and round) in a random order of shards, mixing in the same buffer, so only copies drawn into the same
+worker and round stay close. Reads merge only rows less than ``read_gap`` bytes apart, so sparse rows are not
+fetched with the unused bytes between them.
+
 ``positions`` (evaluation only, opt-in) reads a fixed subset of a split instead: sorted row numbers of the split's
 shard stream (manifest order), cut into equal parts per rank and contiguous parts per worker, each sample read
 individually (for instance a species-stratified sample of the training split scored in evaluation mode).
@@ -69,9 +79,10 @@ from mini_trainer.utils import get_rank, get_world_size, phase_traceback_seconds
 
 FORMAT, VERSION = "mt-shards", 1
 _DRAW_TAG = 0x5A3D  # separates class-weighted draws from the plan's other random streams
+_SPREAD_TAG = 0x5A3E  # the spread draw order's permutation
 HEADER = 512
 INDEX_COLUMNS = ("key", "offset", "size", "crc32")
-SIDE_STATE = ("levels", "shards", "counts", "extra", "positions", "_class_weight", "_shard_weight")  # pickled by file
+SIDE_STATE = ("levels", "shards", "counts", "extra", "positions", "_class_weight", "_shard_weight", "_leaf")  # pickled by file
 
 
 class _StartTrace:
@@ -125,6 +136,19 @@ def load_manifest(root: str | os.PathLike) -> dict:
     return manifest
 
 
+def worker_range(
+    low: int, high: int, *, rank: int, world: int, worker: int, num_workers: int, batch_size: int, drop_last: bool
+) -> tuple[int, int]:
+    """One worker's ``[begin, end)`` positions of the ``[low, high)`` part of an epoch's sample stream."""
+    first, stop = rank_range(high - low, rank, world, batch_size, drop_last)
+    first, stop = first + low, stop + low
+    batches, partial = divmod(stop - first, batch_size)
+    share, extra = divmod(batches, num_workers)
+    begin = first + batch_size * (worker * share + min(worker, extra))
+    end = begin + batch_size * (share + (worker < extra)) + (partial if worker == num_workers - 1 else 0)
+    return begin, end
+
+
 def epoch_plan(
     counts: list[int],
     *,
@@ -144,12 +168,9 @@ def epoch_plan(
     ``window`` restricts the plan to ``[low, high)`` of the epoch's permuted sample stream (a virtual epoch).
     """
     low, high = window if window is not None else (0, sum(counts))
-    first, stop = rank_range(high - low, rank, world, batch_size, drop_last)
-    first, stop = first + low, stop + low
-    batches, partial = divmod(stop - first, batch_size)
-    share, extra = divmod(batches, num_workers)
-    begin = first + batch_size * (worker * share + min(worker, extra))
-    end = begin + batch_size * (share + (worker < extra)) + (partial if worker == num_workers - 1 else 0)
+    begin, end = worker_range(
+        low, high, rank=rank, world=world, worker=worker, num_workers=num_workers, batch_size=batch_size, drop_last=drop_last
+    )
     order = np.random.default_rng([seed, epoch]).permutation(len(counts)) if shuffle else np.arange(len(counts))
     segments, position = [], 0
     for shard in order.tolist():
@@ -212,6 +233,9 @@ class ShardDataset(IterableDataset):
         extra_chunk: int = 64,
         positions: np.ndarray | None = None,
         class_sampling_power: float = 0.0,
+        draw_order: str = "shard",
+        read_gap: int = 256 * 2**10,
+        spread_round: int | None = None,
     ):
         if virtual_epochs < 1:
             raise ValueError(f"virtual_epochs must be at least 1, not {virtual_epochs}.")
@@ -241,7 +265,13 @@ class ShardDataset(IterableDataset):
         first, stop = rank_range(self.total_samples, self.rank, self.world, batch_size, train)
         self._length = stop - first
         self.class_sampling_power = float(class_sampling_power or 0.0)
-        self._class_weight = self._shard_weight = None
+        self._class_weight = self._shard_weight = self._leaf = None
+        if draw_order not in ("shard", "spread"):
+            raise ValueError(f"draw_order must be 'shard' or 'spread', not {draw_order!r}.")
+        if draw_order == "spread" and not self.class_sampling_power:
+            raise ValueError("draw_order 'spread' orders class-weighted draws; it needs class_sampling_power.")
+        self.draw_order, self.read_gap = draw_order, read_gap
+        self.spread_round = spread_round or 16 * max(self.shuffle_buffer, 1)
         if self.class_sampling_power:
             if not train or self.extra is not None:
                 raise ValueError("Class-weighted sampling applies to a training split without extra rows.")
@@ -249,6 +279,8 @@ class ShardDataset(IterableDataset):
             n = np.bincount(np.concatenate(leaf), minlength=len(self.levels[0])).astype(np.float64)
             self._class_weight = np.where(n > 0, np.maximum(n, 1.0) ** -self.class_sampling_power, 0.0)
             self._shard_weight = np.array([self._class_weight[labels].sum() for labels in leaf])
+            if draw_order == "spread":  # every worker draws every shard's rows: keep the labels (side file)
+                self._leaf = [labels.astype(np.int32) for labels in leaf]
         self.positions = None
         if positions is not None:
             if train or self.extra is not None or virtual_epochs != 1:
@@ -359,18 +391,27 @@ class ShardDataset(IterableDataset):
     def _iter_plan(self, worker: int, num_workers: int) -> Iterator[tuple]:
         real_epoch, part = divmod(self.epoch, self.virtual_epochs) if self.train else (0, 0)
         counts, read = self.counts, self._read_segment
-        if self._shard_weight is not None:
-            counts = self.draw_counts(real_epoch).tolist()
-            read = lambda shard, first, stop: self._read_draws(shard, first, stop, real_epoch, counts[shard])  # noqa: E731
-        segments = epoch_plan(
-            counts, epoch=real_epoch, seed=self.seed, shuffle=self.train, rank=self.rank, world=self.world,
-            worker=worker, num_workers=num_workers, batch_size=self.batch_size, drop_last=self.train,
-            window=(part * self.total_samples, (part + 1) * self.total_samples),
-        )  # fmt: skip
+        window = (part * self.total_samples, (part + 1) * self.total_samples)
+        if self._shard_weight is not None and self.draw_order == "spread":
+            segments = self._spread_plan(
+                real_epoch, window, worker, num_workers, rng=np.random.default_rng([self.seed, self.epoch, self.rank, worker, _SPREAD_TAG])
+            )
+            read = lambda shard, rows: self._read_rows(shard, rows, max_gap=self.read_gap)  # noqa: E731
+            sizes = [len(rows) for _, rows in segments]
+        else:
+            if self._shard_weight is not None:
+                counts = self.draw_counts(real_epoch).tolist()
+                read = lambda shard, first, stop: self._read_draws(shard, first, stop, real_epoch, counts[shard])  # noqa: E731
+            segments = epoch_plan(
+                counts, epoch=real_epoch, seed=self.seed, shuffle=self.train, rank=self.rank, world=self.world,
+                worker=worker, num_workers=num_workers, batch_size=self.batch_size, drop_last=self.train, window=window,
+            )  # fmt: skip
+            sizes = [stop - first for _, first, stop in segments]
         rng = np.random.default_rng([self.seed, self.epoch, self.rank, worker])
-        if self.train:
-            segments = [segments[i] for i in rng.permutation(len(segments))]
-        expected, seen, buffer = sum(stop - first for _, first, stop in segments), 0, []
+        if self.train and self.draw_order != "spread":  # spread: rounds keep their order (shards mixed within, below)
+            order = rng.permutation(len(segments))
+            segments, sizes = [segments[i] for i in order], [sizes[i] for i in order]
+        expected, seen, buffer = sum(sizes), 0, []
         for segment in segments:
             for sample in read(*segment):
                 if self.shuffle_buffer <= 1:
@@ -388,6 +429,37 @@ class ShardDataset(IterableDataset):
             yield self._decode(self._pop(buffer, rng))
         if seen != expected:
             raise ShardError(f"Worker {worker} of rank {self.rank} produced {seen} samples, its plan holds {expected}.")
+
+    def spread_stream(self, real_epoch: int) -> tuple[np.ndarray, np.ndarray]:
+        """``(shard, row)`` of every draw of a real epoch, in the spread order (one uniform permutation)."""
+        counts = self.draw_counts(real_epoch)
+        draws = [self.shard_draws(s, real_epoch, int(k), {"labels": self._leaf[s][:, None]}) for s, k in enumerate(counts)]
+        shard_of = np.repeat(np.arange(len(draws), dtype=np.int32), [len(d) for d in draws])
+        rows = np.concatenate(draws).astype(np.int64) if draws else np.empty(0, dtype=np.int64)
+        order = np.arange(len(rows), dtype=np.int64)
+        np.random.default_rng([self.seed, real_epoch, _DRAW_TAG, _SPREAD_TAG]).shuffle(order)
+        return shard_of[order], rows[order]
+
+    def _spread_plan(
+        self, real_epoch: int, window: tuple[int, int], worker: int, num_workers: int, rng: np.random.Generator | None = None
+    ) -> list[tuple[int, np.ndarray]]:
+        """One worker's ``(shard, sorted rows)`` groups, round by round of its contiguous part of the spread stream;
+        within a round the shard groups come in ``rng``'s order (sorted by shard without one)."""
+        begin, end = worker_range(*window, rank=self.rank, world=self.world, worker=worker, num_workers=num_workers,
+                                  batch_size=self.batch_size, drop_last=self.train)  # fmt: skip
+        shard_of, rows = self.spread_stream(real_epoch)
+        shard_of, rows = shard_of[begin:end], rows[begin:end]
+        groups = []
+        for start in range(0, len(rows), self.spread_round):
+            s, r = shard_of[start : start + self.spread_round], rows[start : start + self.spread_round]
+            order = np.lexsort((r, s))
+            s, r = s[order], r[order]
+            cuts = np.flatnonzero(np.diff(s)) + 1
+            round_groups = [(int(g[0]), x) for g, x in zip(np.split(s, cuts), np.split(r, cuts)) if len(x)]
+            if rng is not None:
+                round_groups = [round_groups[i] for i in rng.permutation(len(round_groups))]
+            groups += round_groups
+        return groups
 
     def _iter_positions(self, worker: int, num_workers: int) -> Iterator[tuple]:
         first, stop = rank_range(len(self.positions), self.rank, self.world, self.batch_size, False)
@@ -415,8 +487,11 @@ class ShardDataset(IterableDataset):
         index = self._index(shard)
         yield from self._read_rows(shard, self.shard_draws(shard, real_epoch, k, index)[first:stop], index)
 
-    def _read_rows(self, shard: int, rows: np.ndarray, index: dict | None = None) -> Iterator[tuple]:
-        """Samples at sorted ``rows`` of one shard (repeats yielded again), reading nearby rows in shared chunks."""
+    def _read_rows(self, shard: int, rows: np.ndarray, index: dict | None = None, max_gap: int | None = None) -> Iterator[tuple]:
+        """Samples at sorted ``rows`` of one shard (repeats yielded again), reading nearby rows in shared chunks.
+
+        ``max_gap`` (bytes, optional) also ends a chunk where the next row starts that far past the previous one's end.
+        """
         index = self._index(shard) if index is None else index
         offsets, sizes = index["offset"], index["size"]
         rows = np.asarray(rows, dtype=np.int64).tolist()
@@ -426,6 +501,8 @@ class ShardDataset(IterableDataset):
             while i < len(rows):
                 base, j = offsets[rows[i]] - HEADER, i + 1
                 while j < len(rows) and offsets[rows[j]] + sizes[rows[j]] - base <= self.read_chunk:
+                    if max_gap is not None and offsets[rows[j]] - (offsets[rows[j - 1]] + sizes[rows[j - 1]]) > max_gap:
+                        break
                     j += 1
                 length = offsets[rows[j - 1]] + sizes[rows[j - 1]] - base
                 try:

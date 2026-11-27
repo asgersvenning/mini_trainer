@@ -137,3 +137,91 @@ def test_an_omitted_power_never_oversamples_a_shard_set(tmp_path):
     for builder, extra in ((BaseBuilder, {"multilabel": True}), (HierarchicalBuilder, {})):
         _, train = builder.build_dataloader(**arguments, **extra)
         assert train.dataset._shard_weight is None and train.dataset.class_sampling_power == 0.0
+
+
+def stream_ids(ds, epoch, workers=1):
+    """(shard, row) ids each worker yields, in the order an in-order DataLoader interleaves single samples."""
+    ds.set_epoch(epoch)
+    saved = ds._read_rows
+
+    def ids(shard, rows, index=None, max_gap=None):
+        for r in np.asarray(rows, dtype=np.int64).tolist():
+            yield (shard, r), None, None, None
+
+    ds._read_rows, ds._decode = ids, lambda sample: sample[0]
+    try:
+        per_worker = [list(ds._iter_plan(w, workers)) for w in range(workers)]
+    finally:
+        ds._read_rows = saved
+        del ds._decode
+    return [x for group in zip(*per_worker) for x in group]
+
+
+def median_repeat_gap(order):
+    last, gaps = {}, []
+    for i, x in enumerate(order):
+        if x in last:
+            gaps.append(i - last[x])
+        last[x] = i
+    return float(np.median(gaps))
+
+
+def test_spread_order_keeps_the_draws_and_spreads_repeated_samples_over_the_epoch(tmp_path):
+    root = build_skewed(tmp_path / "s")
+    for epoch in (0, 1):
+        by_shard = make(root, 1.0, shuffle_buffer=4)
+        spread = make(root, 1.0, shuffle_buffer=4, draw_order="spread", spread_round=8)
+        assert Counter(stream_ids(spread, epoch)) == Counter(stream_ids(by_shard, epoch))  # the same draws
+        assert sorted(labels_of(spread, epoch)) == sorted(labels_of(by_shard, epoch))
+        # class 3 has 2 samples drawn ~65 times each: by shard their copies come out together
+        assert median_repeat_gap(stream_ids(spread, epoch)) > 10 * median_repeat_gap(stream_ids(by_shard, epoch))
+
+
+def test_spread_workers_and_ranks_take_disjoint_parts_of_one_permuted_epoch(tmp_path, monkeypatch):
+    root = build_skewed(tmp_path / "s")
+    ds = make(root, 0.5, batch_size=2, draw_order="spread")
+    shard_of, rows = ds.spread_stream(0)
+    assert sorted(zip(shard_of.tolist(), rows.tolist())) == sorted(
+        (s, r) for s, k in enumerate(ds.draw_counts(0).tolist()) for r in ds.shard_draws(s, 0, k).tolist()
+    )
+    parts = []
+    for rank in range(2):
+        monkeypatch.setattr(ds, "rank", rank)
+        monkeypatch.setattr(ds, "world", 2)
+        for worker in range(3):
+            parts += [(s, int(r)) for s, rs in ds._spread_plan(0, (0, ds.total_samples), worker, 3) for r in rs]
+    stream = list(zip(shard_of.tolist(), rows.tolist()))
+    covered = Counter(parts)
+    assert sum(covered.values()) == len(stream) - len(stream) % 4  # equal batches of 2 on 2 ranks
+    assert not covered - Counter(stream)  # nothing outside the epoch's draws, no sample twice too often
+    again = make(root, 0.5, batch_size=2, draw_order="spread")
+    assert stream_ids(again, 0) == stream_ids(make(root, 0.5, batch_size=2, draw_order="spread"), 0)  # deterministic
+    assert stream_ids(again, 0) != stream_ids(again, 1)
+
+
+def test_spread_order_is_opt_in_validated_and_pickles_through_spawned_workers(tmp_path):
+    root = build_skewed(tmp_path / "s")
+    assert make(root, 0.5).draw_order == "shard" and make(root, 0.5)._leaf is None
+    with pytest.raises(ValueError, match="class_sampling_power"):
+        make(root, 0.0, draw_order="spread")
+    with pytest.raises(ValueError, match="draw_order"):
+        make(root, 0.5, draw_order="global")
+    ds = make(root, 0.5, draw_order="spread")
+    ds.set_epoch(2)
+    one = Counter(int(label[0]) for _, label in DataLoader(ds, batch_size=None, num_workers=0))
+    two = Counter(int(label[0]) for _, label in DataLoader(ds, batch_size=None, num_workers=2, multiprocessing_context="spawn"))
+    assert one == two
+
+
+def test_read_gap_splits_chunks_without_changing_the_samples(tmp_path, monkeypatch):
+    root = build_skewed(tmp_path / "s")
+    ds = make(root, 0.5)
+    calls = []
+    real = shards.os.pread
+    monkeypatch.setattr(shards.os, "pread", lambda fd, n, off: calls.append(n) or real(fd, n, off))
+    rows = np.array([0, 3, 6, 6, 9])
+    merged = [key for _, _, key, _ in ds._read_rows(0, rows)]
+    n_merged = len(calls)
+    calls.clear()
+    split = [key for _, _, key, _ in ds._read_rows(0, rows, max_gap=0)]
+    assert merged == split and n_merged == 1 and len(calls) == 4  # the repeated row shares its read

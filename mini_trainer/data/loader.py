@@ -287,12 +287,14 @@ def get_shard_dataloaders(  # noqa: D103
     shard_extra: str | None = None,
     with_keys: bool = False,
     class_sampling_power: float = 0.0,
+    shard_draw_order: str = "shard",
 ):
     """Build one streaming loader per split of a shard set (``mini_trainer.data.shards``).
 
     Workers restart each epoch so they receive the epoch's plan; that costs seconds against an epoch of hours.
     ``shard_extra`` adds weighted rows from outside the set to the training split (``ShardDataset``'s ``extra``).
-    ``class_sampling_power`` (opt-in) draws the training split's samples in proportion to ``count(class) ** -power``.
+    ``class_sampling_power`` (opt-in) draws the training split's samples in proportion to ``count(class) ** -power``;
+    ``shard_draw_order="spread"`` (opt-in) orders those draws as one uniform permutation of the epoch (``ShardDataset``).
     """
     resize_size = _normalize_resize_size(resize_size, error_suffix=".")
     device = torch.device(device) if isinstance(device, str) else device
@@ -320,6 +322,7 @@ def get_shard_dataloaders(  # noqa: D103
             with_keys=with_keys,
             extra=shard_extra if train else None,
             **({"class_sampling_power": class_sampling_power} if train and class_sampling_power else {}),
+            **({"draw_order": shard_draw_order} if train and shard_draw_order != "shard" else {}),
         )
         loader_cls = CUDAPrefetchLoader if cuda_prefetch else DataLoader
         loaders.append(
