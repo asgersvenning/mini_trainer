@@ -22,6 +22,7 @@ from mini_trainer.logging import MultiLogger
 from mini_trainer.modeling import AuxiliaryLogitsContext, EmbeddingContext, SupervisionContext
 from mini_trainer.training.compilation import model_compile_options
 from mini_trainer.training.mixing import BatchRegularizer, mixed_loss
+from mini_trainer.training.profiling import StepProfile
 from mini_trainer.utils import (
     PHASE_TRACEBACK_ENV,  # noqa: F401  (re-exported: the variable's name)
     TERMINAL_WIDTH,
@@ -161,6 +162,7 @@ def train_one_epoch(
     dtype: torch.dtype = torch.float32,
     batch_regularizer: BatchRegularizer | None = None,
     head_summary_every: int | None = None,
+    profile: StepProfile | None = None,
 ):
     """Run an epoch over ``(NCHW inputs, targets)`` batches and finish in eval mode.
 
@@ -181,7 +183,8 @@ def train_one_epoch(
     each is added to the loss, and their parameters are clipped separately from the model's, so their gradient does
     not rescale the model's update. The logged loss stays the model's own. ``head_summary_every`` (opt-in) logs,
     every that many batches and at the epoch's end, the mean training loss since the last line (and the auxiliary
-    loss) with quantiles of the head's trainable magnitudes and biases.
+    loss) with quantiles of the head's trainable magnitudes and biases. ``profile`` (opt-in, ``StepProfile``) times the
+    loop's sections over a window of steps and ends the epoch once its window (and trace) is complete.
     """
     log = get_logger()
 
@@ -205,7 +208,10 @@ def train_one_epoch(
     summary_loss, summary_aux, summary_n = 0.0, 0.0, 0
 
     start_time = time.time()
+    step_end = time.perf_counter()
     for i, (batch, target) in enumerate(pbar):
+        if profile is not None:
+            profile.start_step(model, step_end)
         if getattr(optimizer, "_mini_trainer_optimizer_cudagraphs", False):
             # Model, backward, and optimizer graphs belong to one iteration.
             # Automatic inference can otherwise retire backward's gradient buffers
@@ -215,6 +221,8 @@ def train_one_epoch(
         if len(batch.shape) != 4:
             raise RuntimeError(f"Incorrect {batch.shape=}, expected 4 dimensions, not {len(batch.shape)}.")
         batch, target = batch.to(device, non_blocking=True), target.to(device, non_blocking=True)
+        if profile is not None:
+            profile.mark("h2d")
         with (
             autocast(device_type=device.type, dtype=dtype, enabled=dtype != torch.float32),
             SupervisionContext(target),
@@ -225,7 +233,11 @@ def train_one_epoch(
             lam = 1.0
             if batch_regularizer is not None:
                 inputs, lam = batch_regularizer(inputs)
+            if profile is not None:
+                profile.mark("augment")
             logits = model(inputs)
+            if profile is not None:
+                profile.mark("backbone" if not profile._hooks else "head")
             loss: list[torch.Tensor] | torch.Tensor = criterion(logits, target)
             if lam < 1.0:
                 loss = mixed_loss(loss, criterion(logits, target.flip(0)), lam)
@@ -237,6 +249,8 @@ def train_one_epoch(
                 aux_loss = aux_loss + (sum(term) if isinstance(term, (list, tuple)) else term)
             distill_loss = model_ema.teach(step=step, input=preprocess(batch), student=logits) if model_ema else 0.0
             reg = regularizer(model)
+        if profile is not None:
+            profile.mark("loss")
 
         if isinstance(loss, torch.Tensor) and loss.numel() == 1:
             loss = [loss]
@@ -253,7 +267,11 @@ def train_one_epoch(
                 raise RuntimeError("Interrupted training due to persistent nan's detected in the loss.")
         else:
             nan_errs = 0
+        if profile is not None:
+            profile.mark("check")
         scaler.scale(sum(loss) + reg + distill_loss + aux_loss).backward()
+        if profile is not None:
+            profile.mark("backward")
         scaler.unscale_(optimizer)
         if clip_grad_norm is not None:
             if auxiliary:
@@ -267,6 +285,8 @@ def train_one_epoch(
             raw_model = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
             model_ema.update_parameters(step, raw_model)
             lr_scheduler.step()
+        if profile is not None:
+            profile.mark("optimizer")
 
         logger.consume(
             index=i,
@@ -293,6 +313,11 @@ def train_one_epoch(
                 )
                 summary_loss, summary_aux, summary_n = 0.0, 0.0, 0
         start_time = time.time()
+        if profile is not None:
+            profile.end_step(len(batch), loss)
+            step_end = time.perf_counter()
+            if profile.done:
+                break
     logger.stop_timing()
     logger.synchronize_between_processes()
 
@@ -416,6 +441,7 @@ def train(
     compile_mode: str | None = None,
     fit_loader: DataLoader | None = None,
     fit_every: int = 1,
+    profile_steps: Collection[int] | None = None,
     **kwargs,
 ):
     """Train from ``start_epoch`` up to the total ``epochs`` budget.
@@ -433,6 +459,10 @@ def train(
 
     ``fit_loader`` (opt-in) is a training sample read as evaluation reads; it is scored with the evaluation model
     after every ``fit_every``-th epoch (one-based) and after the last one (``score_fit_sample``).
+
+    ``profile_steps`` (opt-in, ``[warmup, measured]`` or ``[warmup, measured, traced]``) profiles the training loop
+    (``StepProfile``), logs the result and returns it as a dict once the window (and trace) is complete, without
+    evaluation or checkpoints; the run is a benchmark. Without it, the return value is ``None``.
     """
     log = get_logger()
 
@@ -461,6 +491,10 @@ def train(
             torch._dynamo.config.optimize_ddp = False
         model = torch.compile(model, **compile_options)
 
+    profile = None
+    if profile_steps is not None:
+        profile = StepProfile(*profile_steps, device=device, output_dir=output_dir)
+        kwargs["profile"] = profile
     best_eval_metric = -float("inf")
     best_epoch = -1
     for epoch in range(start_epoch, epochs):
@@ -481,6 +515,12 @@ def train(
             dtype=dtype,
             **kwargs,
         )
+        if profile is not None and profile.done:
+            for line in profile.lines():
+                log.info(line)
+            close_phase_window()
+            logger.finish()
+            return profile.report
         eval_metric = evaluate(eval_model, criterion, val_loader, epoch, logger, preprocess, device=device, dtype=dtype)
         if fit_loader is not None and ((epoch + 1) % fit_every == 0 or epoch + 1 == epochs):
             score_fit_sample(eval_model, fit_loader, logger, preprocess, device=device, dtype=dtype)

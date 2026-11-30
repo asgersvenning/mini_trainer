@@ -100,6 +100,7 @@ def main(  # noqa: D417
     keep_checkpoints: list[int] | None = None,
     train_only: list[str] | None = None,
     head_summary_every: int | None = None,
+    profile_steps: list[int] | None = None,
 ):
     """Build training components, restore optional state, and run the epoch loop.
 
@@ -156,6 +157,15 @@ def main(  # noqa: D417
     under a head's trainable magnitudes and biases. Each pattern must match. It excludes ``freeze_backbone``.
     ``head_summary_every`` (opt-in) logs every that many training batches the mean loss and quantiles of the head's
     trainable magnitudes and biases.
+
+    ``scaler_builder_kwargs={"enabled": False}`` (opt-in) trains bfloat16 autocast without the gradient scaler (its
+    range does not need loss scaling); float16 refuses it. Omitted, the scaler is on for any reduced precision.
+
+    ``profile_steps`` (opt-in, ``[warmup, measured]`` or ``[warmup, measured, traced]``) makes the run a benchmark: after
+    ``warmup`` training steps, ``measured`` steps are timed per section of the training step (data wait, host-to-device
+    copy, augmentation, backbone, head, loss, backward, optimizer, logging) with throughput, peak device memory and the
+    mean loss, then ``traced`` steps run under ``torch.profiler``; the run then stops without evaluation, checkpoints
+    or final weights (``mini_trainer.training.profiling.StepProfile``). The window must fit in the first epoch.
     """
     orig_args = locals()
     model_compile_options(compile, compile_mode)
@@ -164,6 +174,8 @@ def main(  # noqa: D417
         raise ValueError(f"keep_checkpoints are zero-based epochs, not {keep_checkpoints}.")
     if train_only and freeze_backbone:
         raise ValueError("Use either `train_only` or `freeze_backbone`, not both.")
+    if profile_steps is not None and not 2 <= len(profile_steps) <= 3:
+        raise ValueError(f"profile_steps is [warmup, measured] or [warmup, measured, traced], not {profile_steps}.")
     if head_summary_every is not None and head_summary_every < 1:
         raise ValueError(f"head_summary_every must be a positive number of batches, not {head_summary_every}.")
     if seed is not None:
@@ -303,6 +315,11 @@ def main(  # noqa: D417
     validate_type(lr_scheduler, torch.optim.lr_scheduler.LRScheduler)
 
     scaler_enabled = model_dtype == torch.float32 and dtype != torch.float32
+    scaler_builder_kwargs = dict(scaler_builder_kwargs)
+    if scaler_builder_kwargs.pop("enabled", True) is False:  # opt-in: bfloat16 autocast without loss scaling
+        if dtype == torch.float16:
+            raise ValueError("float16 training needs the gradient scaler; scaler_builder_kwargs.enabled=False is for bfloat16.")
+        scaler_enabled = False
     scaler = builder.build_scaler(device=device, enabled=scaler_enabled, **scaler_builder_kwargs)
     validate_type(scaler, torch.amp.GradScaler)
     if scaler_enabled:
@@ -387,7 +404,9 @@ def main(  # noqa: D417
         train_loader=train_loader, val_loader=val_loader, epochs=epochs, output=logger_output, name=name, **monitor_kwargs
     )
 
-    train(
+    if profile_steps is not None and sum(profile_steps) > len(train_loader):
+        raise ValueError(f"profile_steps {profile_steps} do not fit in one epoch of {len(train_loader)} training batches.")
+    report = train(
         model=nn_model,
         model_ema=nn_model_ema,
         train_loader=train_loader,
@@ -412,7 +431,10 @@ def main(  # noqa: D417
         **({"fit_loader": fit_loader, "fit_every": fit_every} if fit_loader is not None else {}),
         **({"batch_regularizer": batch_regularizer} if batch_regularizer is not None else {}),
         **({"head_summary_every": head_summary_every} if head_summary_every else {}),
+        **({"profile_steps": profile_steps} if profile_steps is not None else {}),
     )
+    if report is not None:  # a profile run is a benchmark: no final weights
+        return
 
     del train_loader
     del val_loader
@@ -733,6 +755,15 @@ def cli(description="Train a classifier", **extra_kwargs):  # noqa: D103
         default=None,
         dest="head_summary_every",
         help="Log every N training batches the mean loss and quantiles of the head's trainable magnitudes and biases.",
+    )
+    out_args.add_argument(
+        "--profile-steps",
+        type=int,
+        nargs="+",
+        default=None,
+        dest="profile_steps",
+        help="Benchmark: after WARMUP training steps, time MEASURED steps per section of the step and log throughput\n"
+        "and peak memory, optionally trace TRACED more steps with torch.profiler, then stop (no evaluation or weights).",
     )
     out_args.add_argument(
         "--keep-checkpoints",
