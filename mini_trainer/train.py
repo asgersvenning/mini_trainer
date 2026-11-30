@@ -748,11 +748,13 @@ def cli(description="Train a classifier", **extra_kwargs):  # noqa: D103
     cfg_args.add_argument(
         "--optimizer-cudagraphs",
         action="store_true",
+        default=None,  # omitted flag: keep a config file's value
         help="Opt into CUDA graph replay for optimizer updates; requires --compile-optimizer and CUDA.",
     )
     cfg_args.add_argument(
         "--compile-optimizer",
         action="store_true",
+        default=None,  # omitted flag: keep a config file's value
         dest="compile_optimizer",
         help="Compile optimizer updates with tensor learning rates; model compilation is controlled separately.",
     )
@@ -797,6 +799,7 @@ def cli(description="Train a classifier", **extra_kwargs):  # noqa: D103
     cfg_args.add_argument(
         "--compile",
         action="store_true",
+        default=None,  # omitted flag: keep a config file's value
         dest="compile",
         required=False,
         help="Compile the model using torch.compile for faster execution (default=False).",
