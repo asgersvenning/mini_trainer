@@ -1,5 +1,6 @@
 """Opt-in step profile of the training loop (``profile_steps``): time per section, throughput and peak memory."""
 
+import json
 import os
 import time
 from collections import defaultdict
@@ -23,7 +24,10 @@ class StepProfile:
     current stream at the same points (no added synchronization: they are read after the window), so it is the
     stream's elapsed time between two points, idle gaps included. Throughput is images over the window's wall time
     (synchronized at both ends). ``traced`` steps after the window run under ``torch.profiler``; the busiest kernels
-    are logged and the trace is written to ``output_dir``. Timing never changes what is computed.
+    are logged and the trace is written to ``output_dir``. The loss of every step from the first one to the end of the
+    window (warm-up included) is written to ``output_dir`` as ``profile_losses.json`` (``profile_losses_rank<r>.json``
+    under torch.distributed; each rank's local loss), so two settings can be compared step by step on the same data
+    order. Timing never changes what is computed.
     """
 
     def __init__(
@@ -42,6 +46,7 @@ class StepProfile:
         self._hooks: list = []
         self._images = 0
         self._loss = None
+        self._losses: list[torch.Tensor] = []
         self._start = self._end = 0.0
         self._start_event = None
         self._profiler = None
@@ -92,16 +97,19 @@ class StepProfile:
 
     def end_step(self, images: int, loss) -> None:
         """Called after the logging section; ends the window or the trace when it is complete."""
+        if self.step < self.warmup + self.measured:
+            self._losses.append(sum(loss).detach().float() if isinstance(loss, (list, tuple)) else loss.detach().float())
         if self.timing:
             self.mark("logging")
             self._images += images
-            value = sum(loss).detach().float() if isinstance(loss, (list, tuple)) else loss.detach().float()
+            value = self._losses[-1]
             self._loss = value if self._loss is None else self._loss + value
             if self.step == self.warmup + self.measured - 1:
                 self._sync()
                 self._end = time.perf_counter()
                 self._detach_head_hooks()
                 self._summarize()
+                self._write_losses()
                 self.done = not self.traced
         elif self.tracing and self.step == self.warmup + self.measured + self.traced - 1:
             self._sync()
@@ -151,6 +159,17 @@ class StepProfile:
         if self.cuda:
             self.report["max_allocated_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
             self.report["max_reserved_gib"] = torch.cuda.max_memory_reserved(self.device) / 2**30
+
+    def _write_losses(self):
+        if self.output_dir is None:
+            return
+        name = "profile_losses.json"
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            name = f"profile_losses_rank{torch.distributed.get_rank()}.json"
+        path = os.path.join(self.output_dir, name)
+        with open(path, "w") as f:
+            json.dump({"warmup": self.warmup, "measured": self.measured, "losses": torch.stack(self._losses).cpu().tolist()}, f)
+        self.report["losses"] = path
 
     def _write_trace(self):
         sort = "self_cuda_time_total" if self.cuda else "self_cpu_time_total"

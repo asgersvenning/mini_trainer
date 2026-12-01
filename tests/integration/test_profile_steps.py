@@ -1,5 +1,7 @@
 """Opt-in ``profile_steps``: a benchmark window of training steps, then the run stops without evaluation or weights."""
 
+import json
+
 import pytest
 import torch
 
@@ -57,6 +59,8 @@ def test_profile_steps_times_the_window_and_stops(tmp_path, monkeypatch):
     assert "trace_table" in report and len(profile.lines()) == 3
     weights = tmp_path / "output" / "profiled" / "weights"
     assert (weights / "profile_trace.json").is_file()
+    losses = json.loads((weights / "profile_losses.json").read_text())["losses"]
+    assert len(losses) == 7 and abs(sum(losses[2:]) / 5 - report["loss"]) < 1e-5  # warm-up and window, step by step
     assert not any(p.name.endswith((".pt", ".pth")) for p in weights.iterdir())  # no checkpoint, best or final weights
 
 
