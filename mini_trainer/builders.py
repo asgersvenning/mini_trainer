@@ -163,7 +163,8 @@ class BaseBuilder:
         rank, then broadcast it. Split names select matching prefixes in metadata.
         ``drop_unknown_classes`` removes rows whose class (at any level) is not in
         ``cls2idx``, e.g. species excluded by a class-count floor; otherwise such rows
-        are kept. Remaining keywords pass to ``get_dataset_dataloader``.
+        are kept (a shard set raises instead; with the option it leaves out rows by their leaf class).
+        Remaining keywords pass to ``get_dataset_dataloader`` (``get_shard_dataloaders`` for a shard set).
         """
 
         if is_shard_root(input_dir):
@@ -183,6 +184,7 @@ class BaseBuilder:
                 num_workers=num_workers,
                 device=device,
                 hook=hook,
+                drop_unknown_classes=drop_unknown_classes,
                 **kwargs,
             )
             return None, *loaders
@@ -243,9 +245,12 @@ class BaseBuilder:
         read_size: int | None = None,
         prefetch_factor: int | None = None,
         multiprocessing_context: str | None = None,
+        shard_label_columns: list[str] | None = None,
         **kwargs,
     ):
-        """Build a loader of ``(images, raw labels, keys)`` for one evaluation split of a shard set."""
+        """Build a loader of ``(images, raw labels, keys)`` for one evaluation split of a shard set.
+
+        ``shard_label_columns`` names the manifest columns read as the raw labels (as in training)."""
         if split.strip().lower() == "train":
             raise ValueError("Prediction reads an evaluation split of a shard set, not 'train' (its reader crops at random).")
         return get_shard_dataloaders(
@@ -263,6 +268,7 @@ class BaseBuilder:
             prefetch_factor=prefetch_factor,
             multiprocessing_context=multiprocessing_context,
             with_keys=True,
+            shard_label_columns=shard_label_columns,
         )[0]
 
     @staticmethod

@@ -42,6 +42,15 @@ read per shard and round) in a random order of shards, mixing in the same buffer
 worker and round stay close. Reads merge only rows less than ``read_gap`` bytes apart, so sparse rows are not
 fetched with the unused bytes between them.
 
+``label_columns`` (opt-in) names the manifest columns the class specification's ranks read, finest first, instead
+of the manifest's first ones (for instance ``family`` to ``kingdom`` of a set labelled from species up).
+
+``drop_unknown`` (opt-in) leaves out every row whose leaf label is not in the class specification, instead of raising:
+a training split then draws only the other rows (it needs ``class_sampling_power``; a real epoch holds as many draws as
+kept rows, and the left-out classes have weight 0), an evaluation split reads only the other rows (as ``positions``;
+not with virtual epochs). Prediction (``with_keys``) keeps every row. A set without such rows is read exactly as without
+the option. Higher ranks of a kept row must still be in the specification.
+
 ``positions`` (evaluation only, opt-in) reads a fixed subset of a split instead: sorted row numbers of the split's
 shard stream (manifest order), cut into equal parts per rank and contiguous parts per worker, each sample read
 individually (for instance a species-stratified sample of the training split scored in evaluation mode).
@@ -249,6 +258,8 @@ class ShardDataset(IterableDataset):
         draw_order: str = "shard",
         read_gap: int = 256 * 2**10,
         spread_round: int | None = None,
+        label_columns: list[str] | tuple[str, ...] | None = None,
+        drop_unknown: bool = False,
     ):
         if virtual_epochs < 1:
             raise ValueError(f"virtual_epochs must be at least 1, not {virtual_epochs}.")
@@ -260,12 +271,34 @@ class ShardDataset(IterableDataset):
         self.shards = manifest["splits"][split]["shards"]
         self.counts = [s["n_samples"] for s in self.shards]
         self.label_columns = manifest["label_columns"]
+        if label_columns is not None:
+            missing = [c for c in label_columns if c not in self.label_columns]
+            if missing or not label_columns:
+                raise ShardError(f"{root} has no label columns {missing or label_columns}; it has {self.label_columns}.")
+            self.label_columns = list(label_columns)
         self.reader, self.hook, self.batch_size, self.multilabel = reader, hook, batch_size, multilabel
         self.train, self.seed, self.read_chunk, self.verify_crc = train, seed, read_chunk, verify_crc
         self.shuffle_buffer = shuffle_buffer if train else 0
         self.levels = [cls2idx[str(i)] for i in range(len(cls2idx))] if isinstance(next(iter(cls2idx.values())), dict) else [cls2idx]
         if len(self.levels) > len(self.label_columns):
             raise ShardError(f"The class specification has {len(self.levels)} ranks; {root} has labels for {len(self.label_columns)}.")
+        self._rows = list(self.counts)  # rows per shard as stored (``counts`` holds the kept rows when rows are dropped)
+        self._unknown, self.dropped, leaf = False, 0, None
+        if drop_unknown and not with_keys:
+            self._unknown = True  # leaf labels outside the specification read as -1 instead of raising
+            leaf = [self._leaf_labels(shard) for shard in range(len(self.shards))]
+            kept = [int((labels >= 0).sum()) for labels in leaf]
+            self.dropped = sum(self.counts) - sum(kept)
+            if self.dropped == 0:
+                self._unknown = False
+            elif train:
+                if not class_sampling_power or extra is not None:
+                    raise ValueError("Dropping unknown classes from a shard training split needs class_sampling_power and no extra rows.")
+                self.counts = kept
+            else:
+                if positions is not None or virtual_epochs != 1:
+                    raise ValueError("Dropping unknown classes from a shard evaluation split excludes positions and virtual epochs.")
+                positions = np.flatnonzero(np.concatenate(leaf) >= 0)
         self.extra = None
         if extra is not None:
             if not train:
@@ -288,9 +321,12 @@ class ShardDataset(IterableDataset):
         if self.class_sampling_power:
             if not train or self.extra is not None:
                 raise ValueError("Class-weighted sampling applies to a training split without extra rows.")
-            leaf = [self._leaf_labels(shard) for shard in range(len(self.shards))]
-            n = np.bincount(np.concatenate(leaf), minlength=len(self.levels[0])).astype(np.float64)
+            leaf = leaf or [self._leaf_labels(shard) for shard in range(len(self.shards))]
+            every = np.concatenate(leaf)
+            n = np.bincount(every[every >= 0], minlength=len(self.levels[0])).astype(np.float64)
             self._class_weight = np.where(n > 0, np.maximum(n, 1.0) ** -self.class_sampling_power, 0.0)
+            if self._unknown:  # label -1 (left out) reads this weight 0
+                self._class_weight = np.append(self._class_weight, 0.0)
             self._shard_weight = np.array([self._class_weight[labels].sum() for labels in leaf])
             if draw_order == "spread":  # every worker draws every shard's rows: keep the labels (side file)
                 self._leaf = [labels.astype(np.int32) for labels in leaf]
@@ -299,11 +335,16 @@ class ShardDataset(IterableDataset):
             if train or self.extra is not None or virtual_epochs != 1:
                 raise ValueError("A fixed subset of positions is read in evaluation mode, without extra rows or virtual epochs.")
             self.positions = np.unique(np.asarray(positions, dtype=np.int64))
-            if len(self.positions) and (self.positions[0] < 0 or self.positions[-1] >= sum(self.counts)):
+            if len(self.positions) and (self.positions[0] < 0 or self.positions[-1] >= sum(self._rows)):
                 raise ShardError(f"Positions outside split {split!r} of {root} ({sum(self.counts):,} samples).")
             self.total_samples = len(self.positions)
             first, stop = rank_range(self.total_samples, self.rank, self.world, batch_size, False)
             self._length = stop - first
+        if self.dropped and self.rank == 0:
+            get_logger().info(
+                f"Shards {split}: {self.dropped:,} of {sum(self._rows):,} samples have a leaf class outside the class "
+                f"specification and are left out ({sum(self._rows) - self.dropped:,} kept)."
+            )
         if train and self.rank == 0:
             get_logger().info(
                 f"Shards {split}: {sum(self.counts):,} samples in {len(self.shards):,} shards, "
@@ -486,7 +527,7 @@ class ShardDataset(IterableDataset):
         first, stop = rank_range(len(self.positions), self.rank, self.world, self.batch_size, False)
         mine = self.positions[first:stop]
         mine = mine[worker * len(mine) // num_workers : (worker + 1) * len(mine) // num_workers]
-        starts = np.cumsum([0, *self.counts])
+        starts = np.cumsum([0, *self._rows])
         shard_of = np.searchsorted(starts, mine, side="right") - 1
         for shard in np.unique(shard_of).tolist():
             for sample in self._read_rows(shard, mine[shard_of == shard] - starts[shard]):
@@ -499,6 +540,8 @@ class ShardDataset(IterableDataset):
 
     def shard_draws(self, shard: int, real_epoch: int, k: int, index: dict | None = None) -> np.ndarray:
         """The ``k`` drawn rows of ``shard`` in a real epoch of class-weighted sampling, sorted (repeats adjacent)."""
+        if k == 0:  # also a shard whose rows were all left out (total weight 0)
+            return np.empty(0, dtype=np.int64)
         labels = self._leaf_labels(shard) if index is None else index["labels"][:, 0]
         weight = self._class_weight[labels]
         rng = np.random.default_rng([self.seed, real_epoch, _DRAW_TAG, shard])
@@ -552,7 +595,8 @@ class ShardDataset(IterableDataset):
         except Exception as e:
             raise ShardError(f"Cannot read shard index {path}: {e}") from e
         try:
-            classes = np.array([mapping[str(v)] for v in encoded.dictionary.to_pylist()], dtype=np.int64)
+            lookup = (lambda v: mapping.get(v, -1)) if self._unknown else mapping.__getitem__
+            classes = np.array([lookup(str(v)) for v in encoded.dictionary.to_pylist()], dtype=np.int64)
         except KeyError as e:
             raise ShardError(f"{path}: label {e.args[0]!r} of {column} is not in the class specification.") from e
         return classes[encoded.indices.to_numpy(zero_copy_only=False)] if len(classes) else np.empty(0, dtype=np.int64)
@@ -570,8 +614,9 @@ class ShardDataset(IterableDataset):
                 values = pq.read_table(path, columns=[column]).column(column).to_pylist()
             except Exception as e:
                 raise ShardError(f"Cannot read shard index {path}: {e}") from e
+            lookup = (lambda v, m=mapping: m.get(v, -1)) if self._unknown else mapping.__getitem__
             try:
-                parts.append(np.fromiter((mapping[str(v)] for v in values), dtype=np.int64, count=len(values)))
+                parts.append(np.fromiter((lookup(str(v)) for v in values), dtype=np.int64, count=len(values)))
             except KeyError as e:
                 raise ShardError(f"{path}: label {e.args[0]!r} of {column} is not in the class specification.") from e
         return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
@@ -592,6 +637,8 @@ class ShardDataset(IterableDataset):
             image = self.hook(image)
         if self.with_keys:
             return image, label if self.multilabel else label[0], key
+        if self._unknown and label[0] < 0:
+            raise ShardError(f"Sample {key!r} of shard {name} has a left-out class but was read.")
         return image, torch.as_tensor(label if self.multilabel else label[0], dtype=torch.long)
 
     def _index(self, position: int) -> dict:
@@ -628,7 +675,14 @@ class ShardDataset(IterableDataset):
             try:
                 labels[:, level] = [mapping[str(v)] for v in columns[column]]
             except KeyError as e:
-                raise ShardError(f"{path}: label {e.args[0]!r} of {column} is not in the class specification.") from e
+                if not self._unknown:
+                    raise ShardError(f"{path}: label {e.args[0]!r} of {column} is not in the class specification.") from e
+                labels[:, level] = [mapping.get(str(v), -1) for v in columns[column]]  # left-out rows (never read)
+        if self._unknown:
+            bad = (labels[:, 0] >= 0) & (labels < 0).any(axis=1)
+            if bad.any():
+                row = int(np.flatnonzero(bad)[0])
+                raise ShardError(f"{path}: row {row} has a known leaf class and higher ranks outside the class specification.")
         return {**{k: columns[k] for k in INDEX_COLUMNS}, "labels": labels}
 
     def _open(self, position: int) -> tuple[int, str]:
@@ -702,8 +756,8 @@ class ShardDataset(IterableDataset):
 
     def __getitem__(self, i: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Random access in shard order, for inspection (e.g. the augmentation preview); training iterates."""
-        position = int(np.searchsorted(np.cumsum(self.counts), i, side="right"))
-        first = i - sum(self.counts[:position])
+        position = int(np.searchsorted(np.cumsum(self._rows), i, side="right"))
+        first = i - sum(self._rows[:position])
         return self._decode(next(self._read_segment(position, first, first + 1)))
 
 

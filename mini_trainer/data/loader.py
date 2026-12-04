@@ -288,6 +288,8 @@ def get_shard_dataloaders(  # noqa: D103
     with_keys: bool = False,
     class_sampling_power: float = 0.0,
     shard_draw_order: str = "shard",
+    shard_label_columns: list[str] | None = None,
+    drop_unknown_classes: bool = False,
 ):
     """Build one streaming loader per split of a shard set (``mini_trainer.data.shards``).
 
@@ -295,6 +297,9 @@ def get_shard_dataloaders(  # noqa: D103
     ``shard_extra`` adds weighted rows from outside the set to the training split (``ShardDataset``'s ``extra``).
     ``class_sampling_power`` (opt-in) draws the training split's samples in proportion to ``count(class) ** -power``;
     ``shard_draw_order="spread"`` (opt-in) orders those draws as one uniform permutation of the epoch (``ShardDataset``).
+    ``shard_label_columns`` (opt-in) names the manifest columns the class specification's ranks read, finest first;
+    ``drop_unknown_classes`` (opt-in) leaves out rows whose leaf class is not in the specification, except in prediction
+    (``ShardDataset``'s ``label_columns`` and ``drop_unknown``).
     """
     resize_size = _normalize_resize_size(resize_size, error_suffix=".")
     device = torch.device(device) if isinstance(device, str) else device
@@ -323,6 +328,8 @@ def get_shard_dataloaders(  # noqa: D103
             extra=shard_extra if train else None,
             **({"class_sampling_power": class_sampling_power} if train and class_sampling_power else {}),
             **({"draw_order": shard_draw_order} if train and shard_draw_order != "shard" else {}),
+            **({"label_columns": shard_label_columns} if shard_label_columns is not None else {}),
+            **({"drop_unknown": True} if drop_unknown_classes and not with_keys else {}),
         )
         loader_cls = CUDAPrefetchLoader if cuda_prefetch else DataLoader
         loaders.append(
