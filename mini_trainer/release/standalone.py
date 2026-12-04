@@ -4,11 +4,15 @@ This file is copied into each release as ``predict.py`` and imports nothing from
 release runs with ``pip install onnxruntime numpy pillow safetensors``:
 
     python predict.py photo.jpg more.jpg --top 3            # the default head
+    python predict.py photos/ --csv predictions.csv          # a folder (recursive), top-1 per rank in a CSV
+    python predict.py photos/ --taxa my_taxa.txt             # answer only among these taxa (one per line)
     python predict.py photo.jpg --head moths --trunk trunk_fp16.onnx
 
-    from predict import Release
+    from predict import Release, restrict
     release = Release("path/to/release")
     results = release.predict(["photo.jpg"], top=3)        # per image: {rank: [(label, probability), ...]}
+    head, missing = restrict(release.head, ["Noctuidae", "Agrotis segetum"])
+    results = release.predict(["photo.jpg"], head=head)    # renormalised over the listed taxa
     features, embedding = release.embed(["photo.jpg"])      # embedding: L2-normalised, cosine = dot product
 
 A release splits the model in two. The **trunk** maps a square uint8 image to ``features`` (what the
@@ -23,7 +27,10 @@ its children, so ``softmax`` of any rank is that rank's marginal probability.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import csv
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -123,6 +130,41 @@ def subset(head: Head, rows) -> Head:
         magnitude_after_angle=head.magnitude_after_angle,
         hidden_activation=head.hidden_activation,
     )
+
+
+def taxon_rows(head: Head, taxa) -> tuple[np.ndarray, list[str]]:
+    """Rows of the finest rank under any of ``taxa``, and the taxa the head cannot name.
+
+    A taxon is a name at any rank ("Noctuidae", "Agrotis", "Agrotis segetum"): spaces become underscores and case
+    is ignored. It matches a label, or a label's last "|" part when labels are lineages ("Animalia|...|Agrotis").
+    A name containing "|" is a whole lineage ("Plantae|Tracheophyta"), for a name used in two kingdoms.
+    """
+    if head.labels is None:
+        raise ValueError("the head has no labels: load it with its labels JSON")
+    names = [t.strip().replace(" ", "_").lower() for t in taxa]
+    wanted, found = set(names), set()
+    keep = np.zeros(head.sizes[0], dtype=bool)
+    node = np.arange(head.sizes[0])  # each row's ancestor at the current rank
+    for k, labels in enumerate(head.labels):
+        hits = np.zeros(len(labels), dtype=bool)
+        for i, label in enumerate(labels):
+            label = label.lower()
+            for key in {label, label.rsplit("|", 1)[-1]} & wanted:
+                hits[i] = True
+                found.add(key)
+        if k:
+            node = head.parents[k - 1][node]
+        keep |= hits[node]
+    return np.flatnonzero(keep), [t for t, n in zip(taxa, names) if n not in found]
+
+
+def restrict(head: Head, taxa) -> tuple[Head, list[str]]:
+    """The head restricted to ``taxa`` (species, or whole genera, families...; see :func:`taxon_rows`) and the taxa it
+    cannot name. Softmax then renormalises over the listed taxa, so the model can only answer one of them."""
+    rows, missing = taxon_rows(head, taxa)
+    if not len(rows):
+        raise ValueError("none of the taxa is in the head")
+    return subset(head, rows), missing
 
 
 def zscore(cosine: np.ndarray, dim: int) -> np.ndarray:
@@ -273,19 +315,59 @@ def torch_trunk(folder: str | Path, combined: bool = False):
     return Trunk().eval()
 
 
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
+
+
+def image_paths(arguments) -> list[str]:
+    """Image paths as given; a folder becomes its images (searched recursively, sorted)."""
+    paths = []
+    for argument in arguments:
+        if Path(argument).is_dir():
+            paths += sorted(str(p) for p in Path(argument).rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file())
+        else:
+            paths.append(argument)
+    return paths
+
+
+def read_taxa(path: str | Path) -> list[str]:
+    """One taxon per line; blank lines and lines starting with # are skipped."""
+    lines = (line.strip() for line in Path(path).read_text().splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("images", nargs="+")
+    parser.add_argument("images", nargs="+", help="image files or folders (searched recursively)")
     parser.add_argument("--release", default=str(Path(__file__).resolve().parent), help="release folder (default: this file's)")
     parser.add_argument("--head", default=None, help="head name in config.json (default: its default_head)")
     parser.add_argument("--trunk", default=None, help="trunk graph, e.g. trunk_fp16.onnx (default: config)")
     parser.add_argument("--top", type=int, default=1)
+    parser.add_argument("--taxa", default=None, help="text file, one taxon per line (any rank): answer only among them")
+    parser.add_argument("--batch", type=int, default=32, help="images per trunk pass (default: 32)")
+    parser.add_argument("--csv", default=None, help="write top-1 label and probability per rank, one row per image")
     args = parser.parse_args()
     release = Release(args.release, head=args.head, trunk=args.trunk)
-    for path, result in zip(args.images, release.predict(args.images, top=args.top)):
-        print(path)
-        for rank, candidates in result.items():
-            print(f"  {rank:10s} " + ", ".join(f"{label} {p:.3f}" for label, p in candidates))
+    head = release.head
+    if args.taxa:
+        head, missing = restrict(head, read_taxa(args.taxa))
+        if missing:
+            print(f"{len(missing)} taxa not in the model (left out):", *missing, sep="\n  ", file=sys.stderr)
+    paths = image_paths(args.images)
+    with open(args.csv, "w", newline="") if args.csv else contextlib.nullcontext() as handle:
+        writer = csv.writer(handle) if handle else None
+        if writer:
+            writer.writerow(["path"] + [column for rank in head.ranks for column in (rank, f"{rank}_probability")])
+        for start in range(0, len(paths), args.batch):
+            batch = paths[start : start + args.batch]
+            for path, result in zip(batch, release.predict(batch, top=args.top, head=head)):
+                if writer:
+                    writer.writerow([path] + [v for rank in head.ranks for v in (result[rank][0][0], f"{result[rank][0][1]:.6f}")])
+                    continue
+                print(path)
+                for rank, candidates in result.items():
+                    print(f"  {rank:10s} " + ", ".join(f"{label} {p:.3f}" for label, p in candidates))
+    if args.csv:
+        print(f"{len(paths)} images -> {args.csv}")
 
 
 if __name__ == "__main__":

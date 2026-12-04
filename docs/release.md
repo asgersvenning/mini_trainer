@@ -40,8 +40,10 @@ safetensors only. It reads images exactly as the evaluation loader does (`read_s
 centre), scores a head as mini_trainer does
 (`sqrt(D-2)*asin(clamp(g*cos)) + b`, or `g*sqrt(D-2)*asin(clamp(cos)) + b` with `magnitude_after_angle`;
 coarser ranks are logsumexp over children), restricts a head to a class list (`subset`: rows, with
-coarser ranks re-indexed like mini_trainer's class masks) and can rebuild a timm trunk from
-`trunk.safetensors` (`torch_trunk`).
+coarser ranks re-indexed like mini_trainer's class masks) or to named taxa at any rank (`restrict`,
+`--taxa FILE`; case-insensitive, lineage prefixes with `|`) and can rebuild a timm trunk from
+`trunk.safetensors` (`torch_trunk`). Its CLI takes files or folders (searched recursively), runs in
+batches (`--batch`, default 32) and writes top-1 per rank to `--csv FILE`.
 
 Supported: normalised (cosine) `Classifier` and leaf-aggregated `HierarchicalClassifier` heads,
 square-crop preprocessing (`resize_method="crop"`). Other heads and preprocessing are refused.
@@ -77,8 +79,11 @@ JSON written by the model's owner:
 {"title": "...", "summary": "...", "license": "other", "license_name": "...", "license_link": "LICENSE.md",
  "license_files": ["path/to/LICENSE.md"], "license_section": "...", "base_model": "...", "tags": ["..."],
  "training": "...", "results": [{"claim": "...", "source": "where the number is recorded"}],
- "limitations": ["..."], "citation": "@misc{...}"}
+ "limitations": ["..."], "citation": "@misc{...}", "sections_file": "path/to/guide.md"}
 ```
+
+`sections_file` (optional) is a markdown file that replaces the generated "Quick start" section, for a
+release with its own usage guide.
 
 Without `license` (or with failed verification, missing files, or a `predict.py` that does not run)
 the folder is reported as not ready. Licences are never inferred: a trunk derived from licensed

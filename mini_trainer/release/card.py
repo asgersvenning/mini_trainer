@@ -30,7 +30,7 @@ def model_card(config: dict, verification: dict, card: dict) -> str:
         f"| `{name}` | {', '.join(f'{rank} ({n:,})' for rank, n in zip(h['ranks'], h['sizes']))} | `{h['file']}`, `{h['labels']}` |"
         for name, h in heads.items()
     ]
-    file_rows = [f"| `{path}` | {mb:,.1f} MB |" for path, mb in sizes.items()]
+    file_rows = [f"| `{path}` | {f'{mb:,.1f} MB' if mb >= 0.1 else f'{mb * 1e3:,.1f} kB'} |" for path, mb in sizes.items()]
     checks = []
     for name, art in verification.get("artifacts", {}).items():
         if "ranks" in art:
@@ -38,18 +38,7 @@ def model_card(config: dict, verification: dict, card: dict) -> str:
             dmax = max(r["max_abs_logit_diff"] for r in art["ranks"].values())
             checks.append(f"| `{name}` | {worst:.2%} | {dmax:.1e} | {art['embedding_cosine_min']:.5f} |")
     results = [f"- {r['claim']} (source: {r['source']})" for r in card.get("results", [])]
-    lines = front + [
-        f"# {card.get('title', 'TODO: title')}",
-        "",
-        card.get("summary", "TODO: summary"),
-        "",
-        "| | |",
-        "|---|---|",
-        f"| **Trunk** | `{trunk['backbone']}`, {trunk['features']}-d features and the `{config['default_head']}` head's embedding |",
-        f"| **Default head** | {', '.join(f'{rank} ({n:,})' for rank, n in zip(default['ranks'], default['sizes']))} |",
-        f"| **Input** | one RGB image; the largest centred square, resized to {prep['read_size']} px (see Preprocessing) |",
-        f"| **Licence** | {card.get('license_text', card.get('license', '**not decided**'))} |",
-        "",
+    quick_start = [
         "## Quick start",
         "",
         "```bash",
@@ -65,6 +54,28 @@ def model_card(config: dict, verification: dict, card: dict) -> str:
         "local = subset(release.head, rows=[0, 5, 9])         # a species list is a subset of rows",
         "print(release.predict(['photo.jpg'], head=local))",
         "```",
+    ]
+    if "sections_file" in card:  # the owner's own guide replaces the quick start
+        quick_start = [Path(card["sections_file"]).read_text().strip()]
+    single = []
+    if {"model.safetensors", "model.onnx"} <= set(config["files"]):
+        single = [
+            "For a single file, `model.safetensors` holds the trunk and the default head (`trunk.*`, `head.*`) and",
+            "`model.onnx` is them as one graph (outputs `embedding` and `logits_<rank>`).",
+        ]
+    lines = front + [
+        f"# {card.get('title', 'TODO: title')}",
+        "",
+        card.get("summary", "TODO: summary"),
+        "",
+        "| | |",
+        "|---|---|",
+        f"| **Trunk** | `{trunk['backbone']}`, {trunk['features']}-d features and the `{config['default_head']}` head's embedding |",
+        f"| **Default head** | {', '.join(f'{rank} ({n:,})' for rank, n in zip(default['ranks'], default['sizes']))} |",
+        f"| **Input** | one RGB image; the largest centred square, resized to {prep['read_size']} px (see Preprocessing) |",
+        f"| **Licence** | {card.get('license_text', card.get('license', '**not decided**'))} |",
+        "",
+        *quick_start,
         "",
         "## How the model is split",
         "",
@@ -80,8 +91,8 @@ def model_card(config: dict, verification: dict, card: dict) -> str:
         "```",
         "",
         "Heads trained on the same frozen trunk share it; `config.json` records the trunk's hash, so a head can only",
-        "be added to the trunk it was trained on. For a single file, `model.safetensors` holds the trunk and the default",
-        "head (`trunk.*`, `head.*`) and `model.onnx` is them as one graph (outputs `embedding` and `logits_<rank>`).",
+        "be added to the trunk it was trained on.",
+        *single,
         "safetensors is the format to fine-tune or load in PyTorch; ONNX is the format to deploy.",
         "",
         "| head | ranks (classes) | files |",

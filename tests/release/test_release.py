@@ -163,3 +163,85 @@ def test_combined_file_check_detects_one_changed_byte(release, tmp_path):
     data[-1] ^= 1  # the last byte belongs to the last tensor's data
     (folder / "model.safetensors").write_bytes(bytes(data))
     assert not same_tensors(folder, "model.safetensors", parts)
+
+
+def lineage_head():
+    """Four species in three genera, two families, two kingdoms; labels are lineages, as in ToL heads."""
+    species = [
+        "Animalia|Noctuidae|Agrotis|Agrotis_segetum",
+        "Animalia|Noctuidae|Agrotis|Agrotis_ipsilon",
+        "Animalia|Noctuidae|Noctua|Noctua_pronuba",
+        "Plantae|Rosaceae|Rosa|Rosa_canina",
+    ]
+    labels = [
+        species,
+        ["Animalia|Noctuidae|Agrotis", "Animalia|Noctuidae|Noctua", "Plantae|Rosaceae|Rosa"],
+        ["Animalia|Noctuidae", "Plantae|Rosaceae"],
+        ["Animalia", "Plantae"],
+    ]
+    rng = np.random.default_rng(0)
+    direction = rng.normal(size=(4, 8)).astype(np.float32)
+    return standalone.Head(
+        direction=direction / np.linalg.norm(direction, axis=1, keepdims=True),
+        magnitude=np.ones(4, np.float32),
+        bias=np.zeros(4, np.float32),
+        parents=[np.array([0, 0, 1, 2]), np.array([0, 0, 1]), np.array([0, 1])],
+        ranks=["species", "genus", "family", "kingdom"],
+        labels=labels,
+    )
+
+
+def test_restrict_matches_names_at_any_rank():
+    head = lineage_head()
+    local, missing = standalone.restrict(head, ["agrotis segetum", "NOCTUA", "Plantae|Rosaceae", "Nope"])
+    assert local.labels[0] == [head.labels[0][i] for i in (0, 2, 3)]
+    assert missing == ["Nope"]
+    local, missing = standalone.restrict(head, [" Noctuidae "])
+    assert len(local.labels[0]) == 3 and local.labels[3] == ["Animalia"] and missing == []
+    with pytest.raises(ValueError, match="none of the taxa"):
+        standalone.restrict(head, ["Animalia|Noct"])  # a lineage prefix matches whole names only
+
+
+def test_predict_cli_reads_folders_in_batches_with_taxa_and_csv(checkpoint, release, tmp_path, monkeypatch, capsys):
+    import csv
+    import shutil
+    import sys
+
+    _, images = checkpoint
+    folder = tmp_path / "photos"
+    (folder / "sub").mkdir(parents=True)
+    shutil.copy(images[0], folder / "b.png")
+    shutil.copy(images[1], folder / "sub" / "a.PNG")
+    Image.open(images[2]).convert("RGB").save(folder / "c.jpg")
+    (folder / "notes.txt").write_text("not an image")
+    taxa = tmp_path / "taxa.txt"
+    taxa.write_text("# my list\n\ng1\nnope\n")
+    sizes = []
+    embed = standalone.Release.embed
+    monkeypatch.setattr(standalone.Release, "embed", lambda self, paths: sizes.append(len(paths)) or embed(self, paths))
+    out = tmp_path / "predictions.csv"
+    argv = ["predict.py", str(folder), "--release", str(release), "--batch", "2", "--taxa", str(taxa), "--csv", str(out)]
+    monkeypatch.setattr(sys, "argv", argv)
+    standalone.main()
+    assert sizes == [2, 1]
+    assert "nope" in capsys.readouterr().err
+    rows = list(csv.reader(out.open()))
+    assert rows[0] == ["path", "species", "species_probability", "genus", "genus_probability", "family", "family_probability"]
+    assert [row[0] for row in rows[1:]] == [str(folder / "b.png"), str(folder / "c.jpg"), str(folder / "sub" / "a.PNG")]
+    for row in rows[1:]:
+        assert row[1] in ("s2", "s3") and row[3] == "g1" and row[4] == "1.000000" and 0.5 <= float(row[2]) <= 1
+
+
+def test_card_sections_file_and_single_file_sentence(release, tmp_path):
+    from mini_trainer.release.card import model_card
+
+    config = json.loads((release / "config.json").read_text())
+    guide = tmp_path / "guide.md"
+    guide.write_text("## Getting the files\n\nThe owner's own guide.\n")
+    text = model_card(config, {}, {"sections_file": str(guide)})
+    assert "## Quick start" not in text
+    assert text.index("## Getting the files") < text.index("## How the model is split")
+    assert "For a single file, `model.safetensors`" in text  # the tiny release has the combined files
+    split_only = {**config, "files": {k: v for k, v in config["files"].items() if not k.startswith("model.")}}
+    text = model_card(split_only, {}, {})
+    assert "## Quick start" in text and "model.safetensors" not in text
