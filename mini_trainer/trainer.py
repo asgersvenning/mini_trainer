@@ -417,6 +417,20 @@ def score_fit_sample(
     model.train(training_state)
 
 
+def wrap_ddp(model: nn.Module, device: torch.device, sync_batchnorm: bool = True) -> DDP:
+    """Wrap ``model`` for DDP; on CUDA, BatchNorm layers become SyncBatchNorm unless ``sync_batchnorm=False``.
+
+    SyncBatchNorm gathers batch statistics across ranks in every BatchNorm layer (forward and backward), which
+    synchronises the host per layer; ``sync_batchnorm=False`` keeps per-GPU statistics.
+    """
+    device_ids: list[int] | None = None
+    if device.type == "cuda":
+        if sync_batchnorm:
+            model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        device_ids = [device.index]
+    return DDP(model, device_ids=device_ids, find_unused_parameters=True, gradient_as_bucket_view=True, broadcast_buffers=False)
+
+
 def train(
     model: nn.Module,
     model_ema: EMATeacher,
@@ -442,12 +456,14 @@ def train(
     fit_loader: DataLoader | None = None,
     fit_every: int = 1,
     profile_steps: Collection[int] | None = None,
+    sync_batchnorm: bool = True,
     **kwargs,
 ):
     """Train from ``start_epoch`` up to the total ``epochs`` budget.
 
     Evaluate the teacher when enabled, otherwise the model, after each epoch.
-    ``compile_mode`` requires ``compile=True``; DDP wrapping precedes compilation.
+    ``compile_mode`` requires ``compile=True``; DDP wrapping precedes compilation. Under DDP on CUDA, BatchNorm
+    layers become SyncBatchNorm unless ``sync_batchnorm=False`` (see :func:`wrap_ddp`).
     Extra keyword arguments go to ``train_one_epoch`` (for example, clipping).
 
     When ``output_dir`` is set, save model/optimizer/scheduler/scaler and optional
@@ -475,12 +491,7 @@ def train(
     if is_dist_avail_and_initialized():
         log.debug("Model DDP wrap starting...")
 
-        device_ids: list[int] | None = None
-        if device.type == "cuda":
-            model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
-            device_ids = [device.index]
-
-        model = DDP(model, device_ids=device_ids, find_unused_parameters=True, gradient_as_bucket_view=True, broadcast_buffers=False)
+        model = wrap_ddp(model, device, sync_batchnorm)
         log.debug("DDP wrap completed.")
 
     if compile:

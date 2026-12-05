@@ -101,6 +101,7 @@ def main(  # noqa: D417
     train_only: list[str] | None = None,
     head_summary_every: int | None = None,
     profile_steps: list[int] | None = None,
+    sync_batchnorm: bool = True,
 ):
     """Build training components, restore optional state, and run the epoch loop.
 
@@ -157,6 +158,8 @@ def main(  # noqa: D417
     under a head's trainable magnitudes and biases. Each pattern must match. It excludes ``freeze_backbone``.
     ``head_summary_every`` (opt-in) logs every that many training batches the mean loss and quantiles of the head's
     trainable magnitudes and biases.
+    ``sync_batchnorm`` (default True): under multi-GPU DDP on CUDA, BatchNorm layers become SyncBatchNorm; False
+    (``--no-sync-batchnorm``) keeps per-GPU statistics, which avoids a cross-GPU exchange per BatchNorm layer.
 
     ``scaler_builder_kwargs={"enabled": False}`` (opt-in) trains bfloat16 autocast without the gradient scaler (its
     range does not need loss scaling); float16 refuses it. Omitted, the scaler is on for any reduced precision.
@@ -432,6 +435,7 @@ def main(  # noqa: D417
         **({"batch_regularizer": batch_regularizer} if batch_regularizer is not None else {}),
         **({"head_summary_every": head_summary_every} if head_summary_every else {}),
         **({"profile_steps": profile_steps} if profile_steps is not None else {}),
+        sync_batchnorm=sync_batchnorm,
     )
     if report is not None:  # a profile run is a benchmark: no final weights
         return
@@ -781,6 +785,14 @@ def cli(description="Train a classifier", **extra_kwargs):  # noqa: D103
         action="store_true",
         default=None,  # omitted flag: keep a config file's value
         help="Opt into CUDA graph replay for optimizer updates; requires --compile-optimizer and CUDA.",
+    )
+    cfg_args.add_argument(
+        "--no-sync-batchnorm",
+        action="store_false",
+        default=None,  # omitted flag: keep a config file's value
+        dest="sync_batchnorm",
+        help="Under multi-GPU DDP, keep per-GPU BatchNorm statistics instead of converting BatchNorm to SyncBatchNorm\n"
+        "(SyncBatchNorm synchronises every BatchNorm layer across GPUs in each step; config key sync_batchnorm).",
     )
     cfg_args.add_argument(
         "--compile-optimizer",
