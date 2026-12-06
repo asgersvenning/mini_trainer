@@ -18,6 +18,16 @@ from .standalone import FRAMINGS
 REQUIRED = ("title", "summary", "license")
 
 
+def grouping_files(folder, h: dict) -> list[str]:
+    """A head's grouping files: each map, then its linear head's weights when it has one."""
+    files = []
+    for file in h.get("groupings", {}).values():
+        files.append(file)
+        if folder and (linear := json.loads((Path(folder) / file).read_text()).get("linear")):
+            files.append(linear["file"])
+    return files
+
+
 def grouping_line(name: str, head: str, data: dict) -> str:
     """One card line for a grouping file (summed map, or a linear head gated by one category's summed probability)."""
     text = f"- `{name}` (head `{head}`): {len(data['categories'])} categories; "
@@ -49,7 +59,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
     front += [f"  - {tag}" for tag in tags] + ["---", ""]
     head_rows = [
         f"| `{name}` | {', '.join(f'{rank} ({n:,})' for rank, n in zip(h['ranks'], h['sizes']))} | "
-        + ", ".join(f"`{f}`" for f in (h["file"], h["labels"], *h.get("groupings", {}).values()))
+        + ", ".join(f"`{f}`" for f in (h["file"], h["labels"], *grouping_files(folder, h)))
         + " |"
         for name, h in heads.items()
     ]

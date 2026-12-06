@@ -359,6 +359,10 @@ def test_linear_grouping_is_gated_by_the_summed_category(checkpoint, release, tm
     model = standalone.Release(folder, head="tiny")
     for got, want in zip(model.predict(images, top=3), split):
         np.testing.assert_allclose([dict(got["s"])[c] for c in ("A", "B", "Other")], want, rtol=1e-4, atol=1e-6)
+    from mini_trainer.release.card import model_card
+
+    text = model_card(json.loads((folder / "config.json").read_text()), {}, {}, folder)
+    assert "`heads/tiny.s.json`, `heads/tiny.s.safetensors`" in text  # the weights are listed with their map
     add_grouping(folder, "g", ["A", "B", "Other"], index, head="tiny", replace=True)  # back to the summed map
     assert not (folder / "heads/tiny.g.safetensors").exists() and "linear" not in json.loads((folder / "heads/tiny.g.json").read_text())
 
