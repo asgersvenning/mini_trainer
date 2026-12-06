@@ -245,3 +245,77 @@ def test_card_sections_file_and_single_file_sentence(release, tmp_path):
     split_only = {**config, "files": {k: v for k, v in config["files"].items() if not k.startswith("model.")}}
     text = model_card(split_only, {}, {})
     assert "## Quick start" in text and "model.safetensors" not in text
+
+
+def test_framing_pads_with_the_border_colour():
+    rng = np.random.default_rng(1)
+    pixels = rng.integers(0, 256, (10, 21, 3), dtype=np.uint8)
+    image = Image.fromarray(pixels)
+    ring = np.ones((10, 21), bool)
+    ring[2:-2, 2:-2] = False
+    fill = np.round(pixels[ring].mean(0)).astype(np.uint8)
+    assert standalone.frame(image, "crop") is image
+    margin = np.asarray(standalone.frame(image, "margin"))
+    assert margin.shape == (10 + 2 * 3, 21 + 2 * 6, 3)  # ceil(0.25 * 10) rows, ceil(0.25 * 21) columns on each side
+    np.testing.assert_array_equal(margin[3:13, 6:27], pixels)
+    assert (margin[:3] == fill).all() and (margin[:, :6] == fill).all() and (margin[-3:] == fill).all()
+    square = np.asarray(standalone.frame(image, "square"))
+    assert square.shape == (21, 21, 3)
+    np.testing.assert_array_equal(square[5:15], pixels)  # 11 rows: 5 above, 6 below
+    assert (square[:5] == fill).all() and (square[15:] == fill).all()
+    tall = np.asarray(standalone.frame(Image.fromarray(pixels.transpose(1, 0, 2).copy()), "square"))
+    np.testing.assert_array_equal(tall[:, 5:15], pixels.transpose(1, 0, 2))
+    with pytest.raises(ValueError, match="framing must be one of"):
+        standalone.frame(image, "pad")
+
+
+def test_export_records_the_framing_and_predict_uses_it(checkpoint, tmp_path):
+    weights, images = checkpoint
+    with pytest.raises(ValueError, match="framing must be one of"):
+        export_release(weights, tmp_path / "bad", framing="pad")
+    folder = export_release(weights, tmp_path / "margin", fp16=False, combined=False, framing="margin")
+    assert json.loads((folder / "config.json").read_text())["preprocessing"]["framing"] == "margin"
+    release = standalone.Release(folder)
+    assert release.framing == "margin"
+    np.testing.assert_array_equal(release.pixels(images[:1])[0], standalone.read_square(images[0], 40, "margin"))
+    assert standalone.Release(folder, framing="crop").framing == "crop"
+    report = verify_release(folder, weights, images, timing=False)  # verification reads with crop: mini_trainer's own read
+    assert report["pass"] and report["preprocessing"]["identical_images"] == 1.0
+
+
+def test_grouping_sums_class_probabilities(checkpoint, release, tmp_path, monkeypatch):
+    import csv
+    import shutil
+    import sys
+
+    from mini_trainer.release import add_grouping
+
+    _, images = checkpoint
+    folder = shutil.copytree(release, tmp_path / "release")
+    labels = [f"s{i}" for i in range(6)]
+    with pytest.raises(ValueError, match="6 finest classes"):
+        add_grouping(folder, "groups", ["A", "B"], [0, 1], head="tiny")
+    with pytest.raises(ValueError, match="not head 'tiny'"):
+        add_grouping(folder, "groups", ["A", "B"], [0] * 6, head="tiny", labels=labels[::-1])
+    add_grouping(folder, "groups", ["A", "B"], [0, 0, 1, 1, 1, 0], head="tiny", labels=labels)
+    with pytest.raises(FileExistsError):
+        add_grouping(folder, "groups", ["A", "B"], [0] * 6, head="tiny")
+    model = standalone.Release(folder, head="tiny")
+    full = model.predict(images[:2], top=6)
+    for result in full:
+        species = dict(result["species"])
+        groups = dict(result["groups"])
+        assert groups["A"] == pytest.approx(species["s0"] + species["s1"] + species["s5"], abs=1e-6)
+        assert groups["A"] + groups["B"] == pytest.approx(1, abs=1e-6)
+    out = tmp_path / "p.csv"
+    monkeypatch.setattr(sys, "argv", ["predict.py", images[0], "--release", str(folder), "--head", "tiny", "--csv", str(out)])
+    standalone.main()
+    rows = list(csv.reader(out.open()))
+    assert rows[0][-2:] == ["groups", "groups_probability"] and rows[1][-2] in ("A", "B")
+    local, _ = standalone.restrict(model.head, ["s2", "s3"])  # a restricted head keeps each class's category
+    assert dict(model.predict(images[:1], head=local, top=2)[0]["groups"])["B"] == pytest.approx(1, abs=1e-6)
+    from mini_trainer.release.card import model_card
+
+    config = json.loads((folder / "config.json").read_text())
+    text = model_card(config, {}, {}, folder)
+    assert "`heads/tiny.groups.json`" in text and "- `groups` (head `tiny`): 2 categories" in text and "- `margin`:" in text

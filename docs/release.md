@@ -29,6 +29,7 @@ frozen trunk.
 | `trunk.safetensors` | trunk weights under the backbone's own names (timm backbones load into `timm.create_model(name, num_classes=0)` strictly) |
 | `heads/<name>.safetensors` | `direction` (unit prototypes), `magnitude` (g), `bias` (b), `hidden.*`, `parent.<k>` (each node's parent at rank k + 1); metadata: ranks, sizes, `magnitude_after_angle` |
 | `heads/<name>.json` | rank names and labels in output order |
+| `heads/<name>.<grouping>.json` | optional: categories and each finest class's category (`add-grouping`) |
 | `model.safetensors` | trunk and default head in one file (`trunk.*`, `head.*`), tensors identical to the separate files |
 | `model.onnx` (+ `.onnx.data`) | trunk and default head in one graph -> `embedding`, `logits_<rank>` (mini_trainer's eval outputs) |
 | `config.json` | preprocessing, trunk (backbone, sha256 of its weights), heads, every file's size and sha256 |
@@ -44,6 +45,21 @@ coarser ranks re-indexed like mini_trainer's class masks) or to named taxa at an
 `--taxa FILE`; case-insensitive, lineage prefixes with `|`) and can rebuild a timm trunk from
 `trunk.safetensors` (`torch_trunk`). Its CLI takes files or folders (searched recursively), runs in
 batches (`--batch`, default 32) and writes top-1 per rank to `--csv FILE`.
+
+Framing (`--framing`, default from `config.json`, set by `mt_release export --framing`): `crop` is the
+evaluation loader's read above; `margin` pads 25% of the height and width on every side and `square`
+pads the short side to a square, both with the mean colour of the image's outer 2-pixel ring, before the
+same centred square read. Verification always reads with `crop`, mini_trainer's own reader.
+
+## Groupings
+
+```bash
+mt_release add-grouping --release release/ --name groups --map groups.json   # {"categories", "index", "labels"?}
+```
+
+A grouping maps each finest class of a head to one category; `predict.py` reports each category's
+probability as the sum of its classes' (also under `--taxa`) and adds `<name>`, `<name>_probability`
+to the CSV. `labels`, when given, must be the head's finest labels in order.
 
 Supported: normalised (cosine) `Classifier` and leaf-aggregated `HierarchicalClassifier` heads,
 square-crop preprocessing (`resize_method="crop"`). Other heads and preprocessing are refused.

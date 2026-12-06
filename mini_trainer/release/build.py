@@ -236,9 +236,19 @@ def export_release(
     head_name: str = "main",
     fp16: bool = True,
     combined: bool = True,
+    framing: str = "crop",
 ) -> Path:
-    """Checkpoint -> release folder (see the module docstring). Verify it with :func:`verify_release`."""
+    """Checkpoint -> release folder (see the module docstring). Verify it with :func:`verify_release`.
+
+    ``framing`` is ``predict.py``'s default way of making an image square (``standalone.FRAMINGS``): ``crop``
+    is the checkpoint's own read; ``margin`` and ``square`` pad first. Verification always reads with ``crop``.
+    """
     from safetensors.torch import save_file
+
+    from .standalone import FRAMINGS
+
+    if framing not in FRAMINGS:
+        raise ValueError(f"framing must be one of {', '.join(FRAMINGS)}, not {framing!r}")
 
     folder = Path(output)
     if folder.exists():
@@ -249,6 +259,8 @@ def export_release(
     model, preprocess = load_checkpoint(weights)
     trunk, classifier = split(model)
     prep = preprocessing(preprocess, classifier)
+    if framing != "crop":
+        prep["framing"] = framing
     state = trunk_state(trunk)
     digest = tensor_digest(state)
     save_file(state, str(folder / "trunk.safetensors"), metadata={"format": "pt", "trunk_sha256": digest})
@@ -308,5 +320,33 @@ def add_head(weights: str | Path, release: str | Path, name: str, ranks: list[st
     if preprocessing(preprocess, classifier) != config["preprocessing"]:
         raise ValueError("The head was trained with different preprocessing than this release's trunk")
     config["heads"][name] = write_head(folder, name, classifier, ranks, Path(weights).name)
+    write_config(folder, config)
+    return folder
+
+
+def add_grouping(release: str | Path, name: str, categories: list[str], index, head: str | None = None, labels=None) -> Path:
+    """Add a fixed map of a head's finest classes to categories (``heads/<head>.<name>.json``).
+
+    ``index[i]`` is the category of the head's finest class ``i``; ``labels``, when given, must be the head's
+    finest labels in that order (a check that the map was built for this head). ``predict.py`` reports each
+    category's probability as the sum of its classes' probabilities.
+    """
+    folder = Path(release)
+    config = json.loads((folder / "config.json").read_text())
+    head = head or config["default_head"]
+    spec = config["heads"][head]
+    if name in spec.get("groupings", {}) or name in spec["ranks"]:
+        raise FileExistsError(f"Head {head!r} already has an output named {name!r}")
+    names = json.loads((folder / spec["labels"]).read_text())["labels"][0]
+    index = [int(i) for i in index]
+    if len(index) != len(names):
+        raise ValueError(f"The map has {len(index)} entries; head {head!r} has {len(names)} finest classes")
+    if labels is not None and list(labels) != names:
+        raise ValueError(f"The map's labels are not head {head!r}'s finest labels in order")
+    if min(index) < 0 or max(index) >= len(categories):
+        raise ValueError(f"Category indices must lie in [0, {len(categories)})")
+    file = f"heads/{head}.{name}.json"
+    (folder / file).write_text(json.dumps({"categories": list(categories), "labels": names, "index": index}) + "\n")
+    spec.setdefault("groupings", {})[name] = file
     write_config(folder, config)
     return folder

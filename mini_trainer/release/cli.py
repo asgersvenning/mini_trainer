@@ -2,6 +2,7 @@
 
     mt_release export     --weights last.pt --output release/ --ranks species,genus,family --images test.txt
     mt_release add-head   --weights head.pt --release release/ --name moths --images moths.txt
+    mt_release add-grouping --release release/ --name groups --map groups.json
     mt_release verify     --weights last.pt --release release/ --images test.txt
     mt_release package-hf --release release/ --repo-id user/model --card card.json
 
@@ -66,6 +67,13 @@ def run():
     e.add_argument("--head-name", default="main", help="name of the checkpoint's head in the release (default main)")
     e.add_argument("--no-fp16", action="store_true", help="skip trunk_fp16.onnx")
     e.add_argument("--no-combined", action="store_true", help="skip model.safetensors and model.onnx (trunk and head in one file)")
+    e.add_argument(
+        "--framing",
+        default="crop",
+        choices=["crop", "margin", "square"],
+        help="predict.py's default framing: crop (the checkpoint's own read), margin (25%% border-colour "
+        "margin, then the centre square) or square (pad the short side); verification reads with crop",
+    )
 
     a = sub.add_parser("add-head", help="add a head trained on this release's frozen trunk")
     common(a)
@@ -78,6 +86,14 @@ def run():
     v.add_argument("--release", required=True)
     v.add_argument("--head", help="head to verify (default: the release's default head)")
 
+    g = sub.add_parser("add-grouping", help="add a fixed map of a head's finest classes to categories")
+    g.add_argument("--release", required=True)
+    g.add_argument("--name", required=True, help="output name, e.g. groups (predict.py's CSV column)")
+    g.add_argument(
+        "--map", required=True, help='JSON: {"categories": [...], "index": [category per finest class], "labels": [...] (optional)}'
+    )
+    g.add_argument("--head", help="head (default: the release's default head)")
+
     p = sub.add_parser("package-hf", help="write README.md and predict.py, check, print the upload command")
     p.add_argument("--release", required=True)
     p.add_argument("--repo-id", required=True, help="Hugging Face repository, e.g. user/model")
@@ -89,12 +105,19 @@ def run():
     if args.command == "export":
         from .build import export_release
 
-        release = export_release(args.weights, args.output, ranks, args.head_name, fp16=not args.no_fp16, combined=not args.no_combined)
+        release = export_release(
+            args.weights, args.output, ranks, args.head_name, fp16=not args.no_fp16, combined=not args.no_combined, framing=args.framing
+        )
         _verify(args, release)
     elif args.command == "add-head":
         from .build import add_head
 
         _verify(args, add_head(args.weights, args.release, args.name, ranks), head=args.name)
+    elif args.command == "add-grouping":
+        from .build import add_grouping
+
+        data = json.loads(Path(args.map).read_text())
+        add_grouping(args.release, args.name, data["categories"], data["index"], head=args.head, labels=data.get("labels"))
     elif args.command == "verify":
         args.no_verify = False
         _verify(args, args.release, head=args.head)

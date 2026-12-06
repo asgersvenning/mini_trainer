@@ -7,6 +7,7 @@ release runs with ``pip install onnxruntime numpy pillow safetensors``:
     python predict.py photos/ --csv predictions.csv          # a folder (recursive), top-1 per rank in a CSV
     python predict.py photos/ --taxa my_taxa.txt             # answer only among these taxa (one per line)
     python predict.py photo.jpg --head moths --trunk trunk_fp16.onnx
+    python predict.py crops/ --framing square               # pad to a square instead of the release's framing
 
     from predict import Release, restrict
     release = Release("path/to/release")
@@ -41,15 +42,52 @@ EPS = 1e-7  # mini_trainer's cosine clamp: cos in [-1 + EPS, 1 - EPS]
 
 
 # --------------------------------------------------------------------------------------- preprocessing
-def read_square(path: str | Path, size: int) -> np.ndarray:
+FRAMINGS = {
+    "crop": "the largest centred square; cuts the ends of the long side (mini_trainer's own evaluation read)",
+    "margin": "a margin of 25% of the width and height on every side, in the colour of the image's border, then the "
+    "largest centred square (keeps the whole subject)",
+    "square": "the short side padded to a square with the colour of the image's border (keeps the whole subject)",
+}
+
+
+def border_colour(pixels: np.ndarray) -> tuple[int, ...]:
+    """Mean colour of the outer 2-pixel ring of an HWC uint8 image, rounded per channel."""
+    ring = np.ones(pixels.shape[:2], dtype=bool)
+    ring[2:-2, 2:-2] = False
+    return tuple(int(round(float(c))) for c in pixels[ring].mean(0))
+
+
+def frame(image: Image.Image, framing: str = "crop") -> Image.Image:
+    """The image before the square read: unchanged for ``crop``; padded with its border colour for ``margin``
+    (``ceil(0.25 * height)`` rows above and below, ``ceil(0.25 * width)`` columns left and right) and ``square``
+    (the short side padded to the long one, the odd pixel after)."""
+    if framing == "crop":
+        return image
+    if framing not in FRAMINGS:
+        raise ValueError(f"framing must be one of {', '.join(FRAMINGS)}, not {framing!r}")
+    pixels = np.asarray(image)
+    height, width = pixels.shape[:2]
+    if framing == "margin":
+        y, x = int(np.ceil(height * 0.25)), int(np.ceil(width * 0.25))
+        pad = ((y, y), (x, x))
+    else:
+        d = abs(height - width)
+        pad = ((d // 2, d - d // 2), (0, 0)) if height < width else ((0, 0), (d // 2, d - d // 2))
+    fill = border_colour(pixels)
+    channels = [np.pad(pixels[..., c], pad, constant_values=f) for c, f in enumerate(fill)]
+    return Image.fromarray(np.stack(channels, axis=-1))
+
+
+def read_square(path: str | Path, size: int, framing: str = "crop") -> np.ndarray:
     """The largest centred square of an image, resized to ``size`` with PIL bilinear; uint8 ``[3, size, size]``.
 
-    Identical to mini_trainer's evaluation reader (``read_square_crop`` at the centre): the same crop box,
-    including its rounding, and the same PIL filter. EXIF orientation is not applied. The rest of the
-    preprocessing (resampling to the model size and normalisation) is inside the trunk graph.
+    With ``framing="crop"``, identical to mini_trainer's evaluation reader (``read_square_crop`` at the
+    centre): the same crop box, including its rounding, and the same PIL filter. ``margin`` and ``square``
+    pad the image first (:func:`frame`). EXIF orientation is not applied. The rest of the preprocessing
+    (resampling to the model size and normalisation) is inside the trunk graph.
     """
     with Image.open(path) as image:
-        image = image.convert("RGB")
+        image = frame(image.convert("RGB"), framing)
     width, height = image.size
     side = int((width / size if width / size < height / size else height / size) * size)
     left, top = int(0.5 * (width - side)), int(0.5 * (height - side))
@@ -232,19 +270,49 @@ def onnx_session(path: str | Path, threads: int | None = None):
     return ort.InferenceSession(str(path), options, providers=providers)
 
 
-class Release:
-    """A release folder: ``config.json``, a trunk graph and one or more heads."""
+def load_grouping(path: str | Path) -> tuple[list[str], dict[str, int]]:
+    """A grouping file: category names, and each finest-rank label's category (by label, so subsets keep it)."""
+    data = json.loads(Path(path).read_text())
+    return data["categories"], dict(zip(data["labels"], data["index"]))
 
-    def __init__(self, folder: str | Path, head: str | None = None, trunk: str | None = None, threads: int | None = None):
+
+def group(probabilities: np.ndarray, labels: list[str], grouping: tuple[list[str], dict[str, int]]) -> np.ndarray:
+    """Finest-rank probabilities ``[N, C]`` -> category probabilities ``[N, K]``: the sum over each category's classes."""
+    categories, category_of = grouping
+    out = np.zeros((len(probabilities), len(categories)), dtype=probabilities.dtype)
+    np.add.at(out.T, np.array([category_of[label] for label in labels]), probabilities.T)
+    return out
+
+
+class Release:
+    """A release folder: ``config.json``, a trunk graph and one or more heads.
+
+    ``framing`` (``crop``, ``margin`` or ``square``; see :data:`FRAMINGS`) defaults to the release's own
+    (``config.json`` preprocessing, else ``crop``). A head's groupings (fixed maps of its finest classes to
+    categories) are reported next to its ranks.
+    """
+
+    def __init__(
+        self,
+        folder: str | Path,
+        head: str | None = None,
+        trunk: str | None = None,
+        threads: int | None = None,
+        framing: str | None = None,
+    ):
         self.folder = Path(folder)
         self.config = json.loads((self.folder / "config.json").read_text())
         self.read_size = self.config["preprocessing"]["read_size"]
+        self.framing = framing or self.config["preprocessing"].get("framing", "crop")
+        if self.framing not in FRAMINGS:
+            raise ValueError(f"framing must be one of {', '.join(FRAMINGS)}, not {self.framing!r}")
         self.session = onnx_session(self.folder / (trunk or self.config["trunk"]["onnx"]), threads)
         spec = self.config["heads"][head or self.config["default_head"]]
         self.head = load_head(self.folder / spec["file"], self.folder / spec["labels"])
+        self.groupings = {name: load_grouping(self.folder / file) for name, file in spec.get("groupings", {}).items()}
 
     def pixels(self, paths) -> np.ndarray:
-        return np.stack([read_square(path, self.read_size) for path in paths])
+        return np.stack([read_square(path, self.read_size, self.framing) for path in paths])
 
     def embed(self, paths) -> tuple[np.ndarray, np.ndarray]:
         """(features, embedding) from the trunk graph."""
@@ -252,13 +320,16 @@ class Release:
         return features, embedding
 
     def predict(self, paths, top: int = 1, head: Head | None = None) -> list[dict]:
-        """Top-``top`` (label, probability) per rank and image; ``head`` overrides (e.g. a :func:`subset`)."""
+        """Top-``top`` (label, probability) per rank, then per grouping, and image; ``head`` overrides (e.g. a
+        :func:`subset`)."""
         head = head or self.head
         features, _ = self.embed(paths)
         _, ranks = score(features, head)
+        outputs = [(name, softmax(rank), labels) for rank, name, labels in zip(ranks, head.ranks, head.labels or [None] * len(head.ranks))]
+        if head.labels is not None:
+            outputs += [(name, group(outputs[0][1], head.labels[0], g), g[0]) for name, g in self.groupings.items()]
         results = [{} for _ in paths]
-        for rank, name, labels in zip(ranks, head.ranks, head.labels or [None] * len(head.ranks)):
-            probabilities = softmax(rank)
+        for name, probabilities, labels in outputs:
             best = np.argsort(-probabilities, axis=1)[:, :top]
             for result, row, index in zip(results, probabilities, best):
                 result[name] = [(labels[i] if labels else int(i), float(row[i])) for i in index]
@@ -344,9 +415,16 @@ def main():
     parser.add_argument("--top", type=int, default=1)
     parser.add_argument("--taxa", default=None, help="text file, one taxon per line (any rank): answer only among them")
     parser.add_argument("--batch", type=int, default=32, help="images per trunk pass (default: 32)")
-    parser.add_argument("--csv", default=None, help="write top-1 label and probability per rank, one row per image")
+    parser.add_argument("--csv", default=None, help="write top-1 label and probability per rank (and grouping), one row per image")
+    framings = "; ".join(f"'{name}': {text}" for name, text in FRAMINGS.items()).replace("%", "%%")
+    parser.add_argument(
+        "--framing",
+        choices=list(FRAMINGS),
+        default=None,
+        help=f"how each image is made square before reading. {framings}. Default: the release's (config.json)",
+    )
     args = parser.parse_args()
-    release = Release(args.release, head=args.head, trunk=args.trunk)
+    release = Release(args.release, head=args.head, trunk=args.trunk, framing=args.framing)
     head = release.head
     if args.taxa:
         head, missing = restrict(head, read_taxa(args.taxa))
@@ -356,12 +434,13 @@ def main():
     with open(args.csv, "w", newline="") if args.csv else contextlib.nullcontext() as handle:
         writer = csv.writer(handle) if handle else None
         if writer:
-            writer.writerow(["path"] + [column for rank in head.ranks for column in (rank, f"{rank}_probability")])
+            names = list(head.ranks) + list(release.groupings)
+            writer.writerow(["path"] + [column for name in names for column in (name, f"{name}_probability")])
         for start in range(0, len(paths), args.batch):
             batch = paths[start : start + args.batch]
             for path, result in zip(batch, release.predict(batch, top=args.top, head=head)):
                 if writer:
-                    writer.writerow([path] + [v for rank in head.ranks for v in (result[rank][0][0], f"{result[rank][0][1]:.6f}")])
+                    writer.writerow([path] + [v for name in names for v in (result[name][0][0], f"{result[name][0][1]:.6f}")])
                     continue
                 print(path)
                 for rank, candidates in result.items():

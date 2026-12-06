@@ -13,11 +13,12 @@ import sys
 from pathlib import Path
 
 from .build import write_config
+from .standalone import FRAMINGS
 
 REQUIRED = ("title", "summary", "license")
 
 
-def model_card(config: dict, verification: dict, card: dict) -> str:
+def model_card(config: dict, verification: dict, card: dict, folder: str | Path | None = None) -> str:
     prep, trunk = config["preprocessing"], config["trunk"]
     heads = config["heads"]
     default = heads[config["default_head"]]
@@ -27,9 +28,22 @@ def model_card(config: dict, verification: dict, card: dict) -> str:
     front += ["library_name: onnx", "pipeline_tag: image-classification", "tags:"]
     front += [f"  - {tag}" for tag in card.get("tags", [])] + ["  - onnx", "  - safetensors", "  - mini_trainer", "---", ""]
     head_rows = [
-        f"| `{name}` | {', '.join(f'{rank} ({n:,})' for rank, n in zip(h['ranks'], h['sizes']))} | `{h['file']}`, `{h['labels']}` |"
+        f"| `{name}` | {', '.join(f'{rank} ({n:,})' for rank, n in zip(h['ranks'], h['sizes']))} | "
+        + ", ".join(f"`{f}`" for f in (h["file"], h["labels"], *h.get("groupings", {}).values()))
+        + " |"
         for name, h in heads.items()
     ]
+    grouping_lines = (
+        [
+            f"- `{name}` (head `{head}`): {len(json.loads((Path(folder) / file).read_text())['categories'])} categories; "
+            "each category's probability is the sum of its classes' probabilities (`predict.py` reports it after the ranks)."
+            for head, h in heads.items()
+            for name, file in h.get("groupings", {}).items()
+        ]
+        if folder
+        else []
+    )
+    framing = prep.get("framing", "crop")
     file_rows = [f"| `{path}` | {f'{mb:,.1f} MB' if mb >= 0.1 else f'{mb * 1e3:,.1f} kB'} |" for path, mb in sizes.items()]
     checks = []
     for name, art in verification.get("artifacts", {}).items():
@@ -99,10 +113,15 @@ def model_card(config: dict, verification: dict, card: dict) -> str:
         "|---|---|---|",
         *head_rows,
         "",
+        *((["Groupings (fixed maps of a head's finest classes to categories):", "", *grouping_lines, ""]) if grouping_lines else []),
         "## Preprocessing",
         "",
         f"Outside the graph: {prep['reader']} (`read_square` in `predict.py`). Inside the graph: {prep['in_graph']}",
         f"(model size {prep['model_size']} px). Feed `uint8` `[N, 3, {prep['read_size']}, {prep['read_size']}]`; do not normalise.",
+        "",
+        f"Framing, before the square read (`predict.py --framing`; this release's default is `{framing}`):",
+        "",
+        *[f"- `{name}`: {text}" for name, text in FRAMINGS.items()],
         "",
         "## Verification",
         "",
@@ -169,7 +188,7 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
         shutil.copyfile(name, folder / Path(name).name)
     shutil.copyfile(Path(__file__).with_name("standalone.py"), folder / "predict.py")
     write_config(folder, config)  # file hashes now include predict.py and any licence files
-    (folder / "README.md").write_text(model_card(config, verification, card))
+    (folder / "README.md").write_text(model_card(config, verification, card, folder))
     write_config(folder, config)
 
     problems = [f"card field missing: {key}" for key in REQUIRED if key not in card]
