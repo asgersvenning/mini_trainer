@@ -60,7 +60,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
     trunk_files = ", ".join(f"`{f}`" for f in ("trunk.onnx", "trunk_fp16.onnx", "trunk.safetensors") if f in config["files"])
     extra = [
         f"| {c['description']} | {c['images']:,} | `{c['framing']}` | {c['top1_agreement']:.3%} | "
-        f"{c['max_abs_logit_diff']:.2g} | {c.get('note', '')} |"
+        f"{c['max_abs_diff']:.2g} ({c.get('quantity', 'logits')}) | {c.get('note', '')} |"
         for c in verification.get("extra_checks", [])
     ]
     file_rows = [f"| `{path}` | {f'{mb:,.1f} MB' if mb >= 0.1 else f'{mb * 1e3:,.1f} kB'} |" for path, mb in sizes.items()]
@@ -158,7 +158,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
             [
                 "Further checks of the shipped `predict.py` against the checkpoint's own predictions (finest rank):",
                 "",
-                "| check | images | framing | top-1 agreement | max logit difference | result |",
+                "| check | images | framing | top-1 agreement | max abs difference | result |",
                 "|---|---|---|---|---|---|",
                 *extra,
                 "",
@@ -210,7 +210,8 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     """Write ``README.md`` and ``predict.py`` into the release, check it, print the upload command.
 
     ``checks`` are further checks of the shipped ``predict.py`` (``description``, ``images``, ``framing``,
-    ``top1_agreement``, ``max_abs_logit_diff``, optional ``note``), kept in ``verification.json`` (a check with the
+    ``top1_agreement``, ``max_abs_diff``, optional ``quantity`` (default ``logits``) and ``note``), kept in
+    ``verification.json`` (a check with the
     same description replaces the old one) and listed in the card's Verification section.
     Returns the problems that block a release (an empty list means ready).
     """
@@ -219,7 +220,7 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     verification_path = folder / "verification.json"
     verification = json.loads(verification_path.read_text()) if verification_path.exists() else {}
     if checks and verification:
-        required = ("description", "images", "framing", "top1_agreement", "max_abs_logit_diff")
+        required = ("description", "images", "framing", "top1_agreement", "max_abs_diff")
         for check in checks:
             if missing := [key for key in required if key not in check]:
                 raise ValueError(f"check {check.get('description', '?')!r} lacks {missing}")

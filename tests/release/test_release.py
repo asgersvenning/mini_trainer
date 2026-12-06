@@ -365,7 +365,7 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
         "images": 1234,
         "framing": "margin",
         "top1_agreement": 0.9995,
-        "max_abs_logit_diff": 0.075,
+        "max_abs_diff": 0.075,
         "note": "acc 0.9",
     }
     assert package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit", "tags": ["onnx", "bio"]}, checks=[check]) == []
@@ -373,7 +373,7 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
     assert "trunk_fp16.onnx" not in text and "The **trunk** (`trunk.onnx`, `trunk.safetensors`)" in text
     assert text.count("  - onnx") == 1 and text.index("  - onnx") < text.index("  - bio") < text.index("  - safetensors")
     assert "framed `margin`" in text
-    assert "| all crops | 1,234 | `margin` | 99.950% | 0.075 | acc 0.9 |" in text
+    assert "| all crops | 1,234 | `margin` | 99.950% | 0.075 (logits) | acc 0.9 |" in text
     package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit"}, checks=[{**check, "images": 5}])
     assert [c["images"] for c in json.loads((folder / "verification.json").read_text())["extra_checks"]] == [5]
     config = json.loads((folder / "config.json").read_text())

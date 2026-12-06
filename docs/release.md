@@ -95,8 +95,8 @@ with mini_trainer, not accuracy.
 `package-hf` copies `predict.py`, writes `README.md` from the release, `verification.json` and a card
 file, refreshes the hashes, runs `predict.py` in an isolated interpreter (it must not import torch,
 timm or mini_trainer), and prints `hf upload <repo-id> <folder> . --repo-type model`. `--check FILE`
-(repeatable; `description`, `images`, `framing`, `top1_agreement`, `max_abs_logit_diff`, optional `note`)
-records a further check of `predict.py`, such as the default framing on a full dataset, in
+(repeatable; `description`, `images`, `framing`, `top1_agreement`, `max_abs_diff`, optional `quantity`
+(default `logits`) and `note`) records a further check of `predict.py`, such as the default framing on a full dataset, in
 `verification.json` and the card's Verification section. The card file is
 JSON written by the model's owner:
 
