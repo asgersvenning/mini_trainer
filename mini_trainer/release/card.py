@@ -240,6 +240,8 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     elif not verification.get("pass"):
         problems.append("verification failed")
     missing = [path for path in config["files"] if not (folder / path).is_file()]
+    caches = sorted(path for path in config["files"] if "__pycache__/" in path or path.endswith(".pyc"))
+    problems += [f"bytecode cache in the release (importing predict.py from it writes one; use python -B): {path}" for path in caches]
     problems += [f"missing file: {path}" for path in missing]
     image = example_image or next((p for p in verification.get("example_images", []) if Path(p).is_file()), None)
     failure = check_predict_runs(folder, image) if image else "no example image to run predict.py on"

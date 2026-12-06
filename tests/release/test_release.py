@@ -374,7 +374,10 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
     assert text.count("  - onnx") == 1 and text.index("  - onnx") < text.index("  - bio") < text.index("  - safetensors")
     assert "framed `margin`" in text
     assert "| all crops | 1,234 | `margin` | 99.950% | 0.075 (logits) | acc 0.9 |" in text
-    package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit"}, checks=[{**check, "images": 5}])
+    (folder / "__pycache__").mkdir()
+    (folder / "__pycache__/predict.cpython-314.pyc").write_bytes(b"x")
+    problems = package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit"}, checks=[{**check, "images": 5}])
+    assert len(problems) == 1 and "bytecode cache" in problems[0]
     assert [c["images"] for c in json.loads((folder / "verification.json").read_text())["extra_checks"]] == [5]
     config = json.loads((folder / "config.json").read_text())
     assert "| all crops | 5 |" in model_card(config, json.loads((folder / "verification.json").read_text()), {}, folder)
