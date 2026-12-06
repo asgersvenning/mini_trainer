@@ -312,10 +312,69 @@ def test_grouping_sums_class_probabilities(checkpoint, release, tmp_path, monkey
     standalone.main()
     rows = list(csv.reader(out.open()))
     assert rows[0][-2:] == ["groups", "groups_probability"] and rows[1][-2] in ("A", "B")
-    local, _ = standalone.restrict(model.head, ["s2", "s3"])  # a restricted head keeps each class's category
-    assert dict(model.predict(images[:1], head=local, top=2)[0]["groups"])["B"] == pytest.approx(1, abs=1e-6)
+    local, _ = standalone.restrict(model.head, ["s2", "s3"])  # groupings read the unrestricted head
+    restricted = model.predict(images[:2], head=local, top=2)
+    for a, b in zip(restricted, model.predict(images[:2], top=2)):
+        assert a["groups"] == b["groups"] and [label for label, _ in a["species"]] in (["s2", "s3"], ["s3", "s2"])
     from mini_trainer.release.card import model_card
 
     config = json.loads((folder / "config.json").read_text())
     text = model_card(config, {}, {}, folder)
     assert "`heads/tiny.groups.json`" in text and "- `groups` (head `tiny`): 2 categories" in text and "- `margin`:" in text
+
+
+def test_linear_grouping_is_gated_by_the_summed_category(checkpoint, release, tmp_path, monkeypatch):
+    import shutil
+
+    from mini_trainer.release import add_grouping
+
+    _, images = checkpoint
+    folder = shutil.copytree(release, tmp_path / "release")
+    rng = np.random.default_rng(0)
+    linear = {"mu": rng.normal(size=6), "sd": rng.uniform(0.5, 2, 6), "W": rng.normal(size=(6, 2)), "b": rng.normal(size=2)}
+    linear |= {"categories": np.array(["A", "B"]), "C": np.float64(0.1), "view": np.array("v")}
+    index = [0, 0, 1, 1, 2, 2]
+    with pytest.raises(ValueError, match="gate category"):
+        add_grouping(folder, "g", ["A", "B", "Other"], index, head="tiny", linear=linear, gate="Nope")
+    with pytest.raises(ValueError, match="without 'A'"):
+        add_grouping(folder, "g", ["A", "B", "Other"], index, head="tiny", linear=linear, gate="A")
+    add_grouping(folder, "g", ["A", "B", "Other"], index, head="tiny", linear=linear, gate="Other")
+    data = json.loads((folder / "heads/tiny.g.json").read_text())
+    assert data["linear"]["file"] == "heads/tiny.g.safetensors" and data["linear"]["source"] == {"C": 0.1, "view": "v"}
+    model = standalone.Release(folder, head="tiny")
+    features, _ = model.embed(images)
+    logits = standalone.score(features, model.head)[1][0].astype(np.float64)
+    p = standalone.softmax(logits)
+    gate = p[:, 4:].sum(1, keepdims=True)
+    z = ((logits - linear["mu"]) / linear["sd"]) @ linear["W"] + linear["b"]
+    expected = np.concatenate([standalone.softmax(z) * (1 - gate), gate], 1)
+    for got, want in zip(model.predict(images, top=3), expected):
+        np.testing.assert_allclose([dict(got["g"])[c] for c in ("A", "B", "Other")], want, rtol=1e-4, atol=1e-6)
+    add_grouping(folder, "g", ["A", "B", "Other"], index, head="tiny", replace=True)  # back to the summed map
+    assert not (folder / "heads/tiny.g.safetensors").exists() and "linear" not in json.loads((folder / "heads/tiny.g.json").read_text())
+
+
+def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_path):
+    from mini_trainer.release.card import model_card
+
+    weights, images = checkpoint
+    folder = export_release(weights, tmp_path / "r", fp16=False, combined=False, framing="margin")
+    verify_release(folder, weights, images, timing=False)
+    check = {
+        "description": "all crops",
+        "images": 1234,
+        "framing": "margin",
+        "top1_agreement": 0.9995,
+        "max_abs_logit_diff": 0.075,
+        "note": "acc 0.9",
+    }
+    assert package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit", "tags": ["onnx", "bio"]}, checks=[check]) == []
+    text = (folder / "README.md").read_text()
+    assert "trunk_fp16.onnx" not in text and "The **trunk** (`trunk.onnx`, `trunk.safetensors`)" in text
+    assert text.count("  - onnx") == 1 and text.index("  - onnx") < text.index("  - bio") < text.index("  - safetensors")
+    assert "framed `margin`" in text
+    assert "| all crops | 1,234 | `margin` | 99.950% | 0.075 | acc 0.9 |" in text
+    package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit"}, checks=[{**check, "images": 5}])
+    assert [c["images"] for c in json.loads((folder / "verification.json").read_text())["extra_checks"]] == [5]
+    config = json.loads((folder / "config.json").read_text())
+    assert "| all crops | 5 |" in model_card(config, json.loads((folder / "verification.json").read_text()), {}, folder)

@@ -324,18 +324,37 @@ def add_head(weights: str | Path, release: str | Path, name: str, ranks: list[st
     return folder
 
 
-def add_grouping(release: str | Path, name: str, categories: list[str], index, head: str | None = None, labels=None) -> Path:
+def add_grouping(
+    release: str | Path,
+    name: str,
+    categories: list[str],
+    index,
+    head: str | None = None,
+    labels=None,
+    linear: dict | None = None,
+    gate: str | None = None,
+    replace: bool = False,
+) -> Path:
     """Add a fixed map of a head's finest classes to categories (``heads/<head>.<name>.json``).
 
     ``index[i]`` is the category of the head's finest class ``i``; ``labels``, when given, must be the head's
     finest labels in that order (a check that the map was built for this head). ``predict.py`` reports each
     category's probability as the sum of its classes' probabilities.
+
+    ``linear`` (``mu``, ``sd``, ``W``, ``b`` and ``categories``; other entries are recorded as its source) is a
+    linear head on the head's finest logits for every category but ``gate``, stored as
+    ``heads/<head>.<name>.safetensors``: ``gate`` keeps the summed probability and the others become
+    ``softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`` (see ``standalone.group``). ``replace`` overwrites
+    an existing grouping of that name.
     """
+    import numpy as np
+    from safetensors.numpy import save_file
+
     folder = Path(release)
     config = json.loads((folder / "config.json").read_text())
     head = head or config["default_head"]
     spec = config["heads"][head]
-    if name in spec.get("groupings", {}) or name in spec["ranks"]:
+    if name in spec["ranks"] or (name in spec.get("groupings", {}) and not replace):
         raise FileExistsError(f"Head {head!r} already has an output named {name!r}")
     names = json.loads((folder / spec["labels"]).read_text())["labels"][0]
     index = [int(i) for i in index]
@@ -346,7 +365,36 @@ def add_grouping(release: str | Path, name: str, categories: list[str], index, h
     if min(index) < 0 or max(index) >= len(categories):
         raise ValueError(f"Category indices must lie in [0, {len(categories)})")
     file = f"heads/{head}.{name}.json"
-    (folder / file).write_text(json.dumps({"categories": list(categories), "labels": names, "index": index}) + "\n")
+    data = {"categories": list(categories), "labels": names, "index": index}
+    tensors = folder / f"heads/{head}.{name}.safetensors"
+    if linear is not None:
+        if gate not in categories:
+            raise ValueError(f"A linear grouping needs a gate category among {list(categories)}, not {gate!r}")
+        rest = [c for c in categories if c != gate]
+        if [str(c) for c in linear["categories"]] != rest:
+            raise ValueError(f"The linear head's categories must be the grouping's without {gate!r}, in order: {rest}")
+        arrays = {
+            key: np.ascontiguousarray(linear[src], dtype=np.float32)
+            for key, src in (("mu", "mu"), ("sd", "sd"), ("weight", "W"), ("bias", "b"))
+        }
+        if arrays["mu"].shape != (len(names),) or arrays["sd"].shape != (len(names),) or arrays["weight"].shape != (len(names), len(rest)):
+            raise ValueError(f"mu, sd must be [{len(names)}] and W [{len(names)}, {len(rest)}]")
+        if arrays["bias"].shape != (len(rest),) or not (arrays["sd"] > 0).all():
+            raise ValueError(f"b must be [{len(rest)}] and sd positive")
+        save_file(arrays, str(tensors), metadata={"format": "np"})
+        source = {
+            k: (v.item() if getattr(v, "ndim", 1) == 0 else v) for k, v in linear.items() if k not in ("mu", "sd", "W", "b", "categories")
+        }
+        data["linear"] = {
+            "file": tensors.relative_to(folder).as_posix(),
+            "gate": gate,
+            "formula": "P(gate) = sum of its classes' probabilities; "
+            "others = softmax(((logits - mu) / sd) @ weight + bias) * (1 - P(gate))",
+            "source": {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in source.items()},
+        }
+    elif tensors.exists():
+        tensors.unlink()  # a replaced linear grouping's weights
+    (folder / file).write_text(json.dumps(data) + "\n")
     spec.setdefault("groupings", {})[name] = file
     write_config(folder, config)
     return folder

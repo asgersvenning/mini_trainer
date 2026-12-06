@@ -93,12 +93,16 @@ def run():
         "--map", required=True, help='JSON: {"categories": [...], "index": [category per finest class], "labels": [...] (optional)}'
     )
     g.add_argument("--head", help="head (default: the release's default head)")
+    g.add_argument("--linear", help="npz: mu, sd, W, b, categories: a linear head on the finest logits for every category but --gate")
+    g.add_argument("--gate", help="the category that keeps its summed probability (needed with --linear)")
+    g.add_argument("--replace", action="store_true", help="overwrite an existing grouping of this name")
 
     p = sub.add_parser("package-hf", help="write README.md and predict.py, check, print the upload command")
     p.add_argument("--release", required=True)
     p.add_argument("--repo-id", required=True, help="Hugging Face repository, e.g. user/model")
     p.add_argument("--card", required=True, help="JSON: title, summary, license, training, results, limitations, citation")
     p.add_argument("--example-image", help="image predict.py is test-run on (default: one from verification.json)")
+    p.add_argument("--check", action="append", default=[], help="JSON file: a further check of predict.py for the card (repeatable)")
 
     args = parser.parse_args()
     ranks = args.ranks.split(",") if getattr(args, "ranks", None) else None
@@ -117,14 +121,31 @@ def run():
         from .build import add_grouping
 
         data = json.loads(Path(args.map).read_text())
-        add_grouping(args.release, args.name, data["categories"], data["index"], head=args.head, labels=data.get("labels"))
+        linear = None
+        if args.linear:
+            import numpy as np
+
+            with np.load(args.linear, allow_pickle=False) as npz:
+                linear = {key: npz[key] for key in npz.files}
+        add_grouping(
+            args.release,
+            args.name,
+            data["categories"],
+            data["index"],
+            head=args.head,
+            labels=data.get("labels"),
+            linear=linear,
+            gate=args.gate,
+            replace=args.replace,
+        )
     elif args.command == "verify":
         args.no_verify = False
         _verify(args, args.release, head=args.head)
     else:
         from .card import package_hf
 
-        problems = package_hf(args.release, args.repo_id, json.loads(Path(args.card).read_text()), args.example_image)
+        checks = [json.loads(Path(path).read_text()) for path in args.check]
+        problems = package_hf(args.release, args.repo_id, json.loads(Path(args.card).read_text()), args.example_image, checks)
         raise SystemExit(1 if problems else 0)
 
 

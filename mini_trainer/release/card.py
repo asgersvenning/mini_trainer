@@ -18,6 +18,19 @@ from .standalone import FRAMINGS
 REQUIRED = ("title", "summary", "license")
 
 
+def grouping_line(name: str, head: str, data: dict) -> str:
+    """One card line for a grouping file (summed map, or a linear head gated by one category's summed probability)."""
+    text = f"- `{name}` (head `{head}`): {len(data['categories'])} categories; "
+    if "linear" not in data:
+        return text + "each category's probability is the sum of its classes' probabilities (`predict.py` reports it after the ranks)."
+    gate = data["linear"]["gate"]
+    return text + (
+        f"`{gate}` is the sum of its classes' probabilities; the others are a linear head on the finest logits "
+        f"(`{data['linear']['file']}`: `softmax(((logits - mu) / sd) @ weight + bias)`) times `1 - P({gate})`. "
+        "`predict.py` reports it after the ranks, from the unrestricted head."
+    )
+
+
 def model_card(config: dict, verification: dict, card: dict, folder: str | Path | None = None) -> str:
     prep, trunk = config["preprocessing"], config["trunk"]
     heads = config["heads"]
@@ -26,7 +39,8 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
     front = ["---", f"license: {card.get('license', 'TODO-OWNER-DECISION')}"]
     front += [f"{key}: {card[key]}" for key in ("license_name", "license_link", "base_model") if key in card]
     front += ["library_name: onnx", "pipeline_tag: image-classification", "tags:"]
-    front += [f"  - {tag}" for tag in card.get("tags", [])] + ["  - onnx", "  - safetensors", "  - mini_trainer", "---", ""]
+    tags = list(dict.fromkeys([*card.get("tags", []), "onnx", "safetensors", "mini_trainer"]))  # card's first, no repeats
+    front += [f"  - {tag}" for tag in tags] + ["---", ""]
     head_rows = [
         f"| `{name}` | {', '.join(f'{rank} ({n:,})' for rank, n in zip(h['ranks'], h['sizes']))} | "
         + ", ".join(f"`{f}`" for f in (h["file"], h["labels"], *h.get("groupings", {}).values()))
@@ -35,8 +49,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
     ]
     grouping_lines = (
         [
-            f"- `{name}` (head `{head}`): {len(json.loads((Path(folder) / file).read_text())['categories'])} categories; "
-            "each category's probability is the sum of its classes' probabilities (`predict.py` reports it after the ranks)."
+            grouping_line(name, head, json.loads((Path(folder) / file).read_text()))
             for head, h in heads.items()
             for name, file in h.get("groupings", {}).items()
         ]
@@ -44,6 +57,12 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         else []
     )
     framing = prep.get("framing", "crop")
+    trunk_files = ", ".join(f"`{f}`" for f in ("trunk.onnx", "trunk_fp16.onnx", "trunk.safetensors") if f in config["files"])
+    extra = [
+        f"| {c['description']} | {c['images']:,} | `{c['framing']}` | {c['top1_agreement']:.3%} | "
+        f"{c['max_abs_logit_diff']:.2g} | {c.get('note', '')} |"
+        for c in verification.get("extra_checks", [])
+    ]
     file_rows = [f"| `{path}` | {f'{mb:,.1f} MB' if mb >= 0.1 else f'{mb * 1e3:,.1f} kB'} |" for path, mb in sizes.items()]
     checks = []
     for name, art in verification.get("artifacts", {}).items():
@@ -86,14 +105,14 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "|---|---|",
         f"| **Trunk** | `{trunk['backbone']}`, {trunk['features']}-d features and the `{config['default_head']}` head's embedding |",
         f"| **Default head** | {', '.join(f'{rank} ({n:,})' for rank, n in zip(default['ranks'], default['sizes']))} |",
-        f"| **Input** | one RGB image; the largest centred square, resized to {prep['read_size']} px (see Preprocessing) |",
+        f"| **Input** | one RGB image, framed `{framing}` ({FRAMINGS[framing]}), resized to {prep['read_size']} px; see Preprocessing |",
         f"| **Licence** | {card.get('license_text', card.get('license', '**not decided**'))} |",
         "",
         *quick_start,
         "",
         "## How the model is split",
         "",
-        "The **trunk** (`trunk.onnx`, `trunk_fp16.onnx`, `trunk.safetensors`) maps an image to `features`, the",
+        f"The **trunk** ({trunk_files}) maps an image to `features`, the",
         "classifier's input, and to `embedding`, the default head's L2-normalised embedding (useful for retrieval and",
         "few-shot use on its own). A **head** (`heads/<name>.safetensors`) holds an optional hidden layer, one unit",
         "prototype per class with a learned magnitude `g` and bias `b`, and each class's parent at every rank.",
@@ -126,7 +145,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "## Verification",
         "",
         f"Every file was checked against mini_trainer's own evaluation of the checkpoint on {verification.get('images', 0)}",
-        "real images, through `predict.py`'s own reader (identical pixels for "
+        "real images, through `predict.py`'s own reader with the `crop` framing, mini_trainer's own read (identical pixels for "
         f"{verification.get('preprocessing', {}).get('identical_images', 0):.1%} of images). This is agreement with the",
         "training framework, not accuracy. The largest logit differences are for classes whose cosine sits at the clamp",
         "(asin is vertical at -1 and 1), far below the top class; they do not change rankings.",
@@ -135,6 +154,18 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "|---|---|---|---|",
         *checks,
         "",
+        *(
+            [
+                "Further checks of the shipped `predict.py` against the checkpoint's own predictions (finest rank):",
+                "",
+                "| check | images | framing | top-1 agreement | max logit difference | result |",
+                "|---|---|---|---|---|---|",
+                *extra,
+                "",
+            ]
+            if extra
+            else []
+        ),
         "## Files",
         "",
         "| file | size |",
@@ -175,15 +206,26 @@ def check_predict_runs(folder: Path, image: str) -> str | None:
     return None if done.returncode == 0 else (done.stderr or done.stdout).strip()[-500:]
 
 
-def package_hf(release, repo_id: str, card: dict, example_image: str | None = None) -> list[str]:
+def package_hf(release, repo_id: str, card: dict, example_image: str | None = None, checks: list[dict] | None = None) -> list[str]:
     """Write ``README.md`` and ``predict.py`` into the release, check it, print the upload command.
 
+    ``checks`` are further checks of the shipped ``predict.py`` (``description``, ``images``, ``framing``,
+    ``top1_agreement``, ``max_abs_logit_diff``, optional ``note``), kept in ``verification.json`` (a check with the
+    same description replaces the old one) and listed in the card's Verification section.
     Returns the problems that block a release (an empty list means ready).
     """
     folder = Path(release)
     config = json.loads((folder / "config.json").read_text())
     verification_path = folder / "verification.json"
     verification = json.loads(verification_path.read_text()) if verification_path.exists() else {}
+    if checks and verification:
+        required = ("description", "images", "framing", "top1_agreement", "max_abs_logit_diff")
+        for check in checks:
+            if missing := [key for key in required if key not in check]:
+                raise ValueError(f"check {check.get('description', '?')!r} lacks {missing}")
+        new = {check["description"] for check in checks}
+        verification["extra_checks"] = [c for c in verification.get("extra_checks", []) if c["description"] not in new] + checks
+        verification_path.write_text(json.dumps(verification, indent=2) + "\n")
     for name in card.get("license_files", []):
         shutil.copyfile(name, folder / Path(name).name)
     shutil.copyfile(Path(__file__).with_name("standalone.py"), folder / "predict.py")

@@ -58,8 +58,14 @@ mt_release add-grouping --release release/ --name groups --map groups.json   # {
 ```
 
 A grouping maps each finest class of a head to one category; `predict.py` reports each category's
-probability as the sum of its classes' (also under `--taxa`) and adds `<name>`, `<name>_probability`
-to the CSV. `labels`, when given, must be the head's finest labels in order.
+probability as the sum of its classes' and adds `<name>`, `<name>_probability` to the CSV. Groupings
+always read the release's unrestricted head, so `--taxa` does not change them. `labels`, when given,
+must be the head's finest labels in order.
+
+`--linear head.npz --gate Other` adds a linear head on the finest logits (`mu`, `sd`, `W`, `b` and
+`categories`, the grouping's categories without the gate, in order; stored as
+`heads/<head>.<name>.safetensors`): the gate category keeps its summed probability and the others become
+`softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`. `--replace` overwrites a grouping.
 
 Supported: normalised (cosine) `Classifier` and leaf-aggregated `HierarchicalClassifier` heads,
 square-crop preprocessing (`resize_method="crop"`). Other heads and preprocessing are refused.
@@ -88,7 +94,10 @@ with mini_trainer, not accuracy.
 
 `package-hf` copies `predict.py`, writes `README.md` from the release, `verification.json` and a card
 file, refreshes the hashes, runs `predict.py` in an isolated interpreter (it must not import torch,
-timm or mini_trainer), and prints `hf upload <repo-id> <folder> . --repo-type model`. The card file is
+timm or mini_trainer), and prints `hf upload <repo-id> <folder> . --repo-type model`. `--check FILE`
+(repeatable; `description`, `images`, `framing`, `top1_agreement`, `max_abs_logit_diff`, optional `note`)
+records a further check of `predict.py`, such as the default framing on a full dataset, in
+`verification.json` and the card's Verification section. The card file is
 JSON written by the model's owner:
 
 ```json

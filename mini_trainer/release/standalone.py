@@ -270,17 +270,48 @@ def onnx_session(path: str | Path, threads: int | None = None):
     return ort.InferenceSession(str(path), options, providers=providers)
 
 
-def load_grouping(path: str | Path) -> tuple[list[str], dict[str, int]]:
-    """A grouping file: category names, and each finest-rank label's category (by label, so subsets keep it)."""
+@dataclass
+class Grouping:
+    """A fixed map of a head's finest classes to categories, optionally with a linear head on its finest logits.
+
+    Without ``linear``, a category's probability is the sum of its classes' probabilities. With it, the ``gate``
+    category keeps that sum and the other categories share the rest: ``softmax(((logits - mu) / sd) @ weight + bias)
+    * (1 - P(gate))``, the linear head's columns in the order of the categories without ``gate``.
+    """
+
+    categories: list[str]
+    index: np.ndarray  # [C] category of each finest class, in the head's order
+    linear: dict[str, np.ndarray] | None = None  # mu, sd [C]; weight [C, K - 1]; bias [K - 1]
+    gate: int | None = None  # index of the gate category
+
+
+def load_grouping(path: str | Path, labels: list[str]) -> Grouping:
+    """A grouping file written by ``mt_release add-grouping``, for a head whose finest labels are ``labels``."""
     data = json.loads(Path(path).read_text())
-    return data["categories"], dict(zip(data["labels"], data["index"]))
+    if data["labels"] != labels:
+        raise ValueError(f"{path}: the grouping was written for other finest labels than its head's")
+    linear = gate = None
+    if "linear" in data:
+        from safetensors import safe_open
+
+        with safe_open(str(Path(path).parent.parent / data["linear"]["file"]), framework="numpy") as handle:
+            linear = {key: handle.get_tensor(key) for key in ("mu", "sd", "weight", "bias")}
+        gate = data["categories"].index(data["linear"]["gate"])
+    return Grouping(data["categories"], np.asarray(data["index"], dtype=np.int64), linear, gate)
 
 
-def group(probabilities: np.ndarray, labels: list[str], grouping: tuple[list[str], dict[str, int]]) -> np.ndarray:
-    """Finest-rank probabilities ``[N, C]`` -> category probabilities ``[N, K]``: the sum over each category's classes."""
-    categories, category_of = grouping
-    out = np.zeros((len(probabilities), len(categories)), dtype=probabilities.dtype)
-    np.add.at(out.T, np.array([category_of[label] for label in labels]), probabilities.T)
+def group(logits: np.ndarray, grouping: Grouping) -> np.ndarray:
+    """Finest-rank logits ``[N, C]`` of the grouping's own (unrestricted) head -> category probabilities ``[N, K]``."""
+    probabilities = softmax(logits)
+    out = np.zeros((len(logits), len(grouping.categories)), dtype=probabilities.dtype)
+    np.add.at(out.T, grouping.index, probabilities.T)
+    if grouping.linear is None:
+        return out
+    linear = grouping.linear
+    z = ((logits - linear["mu"]) / linear["sd"]) @ linear["weight"] + linear["bias"]
+    gate = out[:, grouping.gate : grouping.gate + 1]
+    rest = [k for k in range(len(grouping.categories)) if k != grouping.gate]
+    out[:, rest] = softmax(z) * (1 - gate)
     return out
 
 
@@ -309,7 +340,7 @@ class Release:
         self.session = onnx_session(self.folder / (trunk or self.config["trunk"]["onnx"]), threads)
         spec = self.config["heads"][head or self.config["default_head"]]
         self.head = load_head(self.folder / spec["file"], self.folder / spec["labels"])
-        self.groupings = {name: load_grouping(self.folder / file) for name, file in spec.get("groupings", {}).items()}
+        self.groupings = {name: load_grouping(self.folder / file, self.head.labels[0]) for name, file in spec.get("groupings", {}).items()}
 
     def pixels(self, paths) -> np.ndarray:
         return np.stack([read_square(path, self.read_size, self.framing) for path in paths])
@@ -320,14 +351,15 @@ class Release:
         return features, embedding
 
     def predict(self, paths, top: int = 1, head: Head | None = None) -> list[dict]:
-        """Top-``top`` (label, probability) per rank, then per grouping, and image; ``head`` overrides (e.g. a
-        :func:`subset`)."""
+        """Top-``top`` (label, probability) per rank, then per grouping, and image; ``head`` overrides the ranks (e.g.
+        a :func:`subset`). Groupings always read the release's own head, so a restriction does not change them."""
         head = head or self.head
         features, _ = self.embed(paths)
         _, ranks = score(features, head)
         outputs = [(name, softmax(rank), labels) for rank, name, labels in zip(ranks, head.ranks, head.labels or [None] * len(head.ranks))]
-        if head.labels is not None:
-            outputs += [(name, group(outputs[0][1], head.labels[0], g), g[0]) for name, g in self.groupings.items()]
+        if self.groupings:
+            full = ranks[0] if head is self.head else score(features, self.head)[1][0]
+            outputs += [(name, group(full, g), g.categories) for name, g in self.groupings.items()]
         results = [{} for _ in paths]
         for name, probabilities, labels in outputs:
             best = np.argsort(-probabilities, axis=1)[:, :top]
@@ -413,7 +445,9 @@ def main():
     parser.add_argument("--head", default=None, help="head name in config.json (default: its default_head)")
     parser.add_argument("--trunk", default=None, help="trunk graph, e.g. trunk_fp16.onnx (default: config)")
     parser.add_argument("--top", type=int, default=1)
-    parser.add_argument("--taxa", default=None, help="text file, one taxon per line (any rank): answer only among them")
+    parser.add_argument(
+        "--taxa", default=None, help="text file, one taxon per line (any rank): answer only among them (groupings are not restricted)"
+    )
     parser.add_argument("--batch", type=int, default=32, help="images per trunk pass (default: 32)")
     parser.add_argument("--csv", default=None, help="write top-1 label and probability per rank (and grouping), one row per image")
     framings = "; ".join(f"'{name}': {text}" for name, text in FRAMINGS.items()).replace("%", "%%")
