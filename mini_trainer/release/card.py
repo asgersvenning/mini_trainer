@@ -156,7 +156,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "",
         *(
             [
-                "Further checks of the shipped `predict.py` against the checkpoint's own predictions (finest rank):",
+                "Further checks of the shipped `predict.py` against the checkpoint's own predictions:",
                 "",
                 "| check | images | framing | top-1 agreement | max abs difference | result |",
                 "|---|---|---|---|---|---|",
