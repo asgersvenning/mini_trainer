@@ -26,8 +26,14 @@ def grouping_line(name: str, head: str, data: dict) -> str:
     gate = data["linear"]["gate"]
     return text + (
         f"`{gate}` is the sum of its classes' probabilities; the others are a linear head on the finest logits "
-        f"(`{data['linear']['file']}`: `softmax(((logits - mu) / sd) @ weight + bias)`) times `1 - P({gate})`. "
-        "`predict.py` reports it after the ranks, from the unrestricted head."
+        f"(`{data['linear']['file']}`: `softmax(((logits - mu) / sd) @ weight + bias)`) times `1 - P({gate})`"
+        + (
+            f"; the total of {', '.join(f'`{c}`' for c in data['linear']['split_by_map'])} is shared among them in the "
+            "proportions of their summed probabilities"
+            if data["linear"].get("split_by_map")
+            else ""
+        )
+        + ". `predict.py` reports it after the ranks, from the unrestricted head."
     )
 
 

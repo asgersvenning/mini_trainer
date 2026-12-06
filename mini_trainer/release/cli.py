@@ -96,6 +96,7 @@ def run():
     g.add_argument("--linear", help="npz: mu, sd, W, b, categories: a linear head on the finest logits for every category but --gate")
     g.add_argument("--gate", help="the category that keeps its summed probability (needed with --linear)")
     g.add_argument("--replace", action="store_true", help="overwrite an existing grouping of this name")
+    g.add_argument("--split-by-map", help="with --linear: comma-separated categories whose total is shared in the map's proportions")
 
     p = sub.add_parser("package-hf", help="write README.md and predict.py, check, print the upload command")
     p.add_argument("--release", required=True)
@@ -137,6 +138,7 @@ def run():
             linear=linear,
             gate=args.gate,
             replace=args.replace,
+            split_by_map=args.split_by_map.split(",") if args.split_by_map else None,
         )
     elif args.command == "verify":
         args.no_verify = False

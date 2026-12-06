@@ -350,6 +350,15 @@ def test_linear_grouping_is_gated_by_the_summed_category(checkpoint, release, tm
     expected = np.concatenate([standalone.softmax(z) * (1 - gate), gate], 1)
     for got, want in zip(model.predict(images, top=3), expected):
         np.testing.assert_allclose([dict(got["g"])[c] for c in ("A", "B", "Other")], want, rtol=1e-4, atol=1e-6)
+    with pytest.raises(ValueError, match="split_by_map needs two or more"):
+        add_grouping(folder, "s", ["A", "B", "Other"], index, head="tiny", linear=linear, gate="Other", split_by_map=["A", "Other"])
+    add_grouping(folder, "s", ["A", "B", "Other"], index, head="tiny", linear=linear, gate="Other", split_by_map=["A", "B"])
+    summed = np.concatenate([p[:, :2].sum(1, keepdims=True), p[:, 2:4].sum(1, keepdims=True), gate], 1)
+    split = expected.copy()
+    split[:, :2] = expected[:, :2].sum(1, keepdims=True) * summed[:, :2] / summed[:, :2].sum(1, keepdims=True)
+    model = standalone.Release(folder, head="tiny")
+    for got, want in zip(model.predict(images, top=3), split):
+        np.testing.assert_allclose([dict(got["s"])[c] for c in ("A", "B", "Other")], want, rtol=1e-4, atol=1e-6)
     add_grouping(folder, "g", ["A", "B", "Other"], index, head="tiny", replace=True)  # back to the summed map
     assert not (folder / "heads/tiny.g.safetensors").exists() and "linear" not in json.loads((folder / "heads/tiny.g.json").read_text())
 

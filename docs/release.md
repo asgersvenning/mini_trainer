@@ -65,7 +65,9 @@ must be the head's finest labels in order.
 `--linear head.npz --gate Other` adds a linear head on the finest logits (`mu`, `sd`, `W`, `b` and
 `categories`, the grouping's categories without the gate, in order; stored as
 `heads/<head>.<name>.safetensors`): the gate category keeps its summed probability and the others become
-`softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`. `--replace` overwrites a grouping.
+`softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`. `--split-by-map A,B` then shares the linear
+head's total over A and B between them in the proportions of their summed probabilities. `--replace`
+overwrites a grouping.
 
 Supported: normalised (cosine) `Classifier` and leaf-aggregated `HierarchicalClassifier` heads,
 square-crop preprocessing (`resize_method="crop"`). Other heads and preprocessing are refused.

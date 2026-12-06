@@ -276,13 +276,15 @@ class Grouping:
 
     Without ``linear``, a category's probability is the sum of its classes' probabilities. With it, the ``gate``
     category keeps that sum and the other categories share the rest: ``softmax(((logits - mu) / sd) @ weight + bias)
-    * (1 - P(gate))``, the linear head's columns in the order of the categories without ``gate``.
+    * (1 - P(gate))``, the linear head's columns in the order of the categories without ``gate``. ``split`` then
+    shares the linear head's total over some categories among them in the proportions of their summed probabilities.
     """
 
     categories: list[str]
     index: np.ndarray  # [C] category of each finest class, in the head's order
     linear: dict[str, np.ndarray] | None = None  # mu, sd [C]; weight [C, K - 1]; bias [K - 1]
     gate: int | None = None  # index of the gate category
+    split: list[int] | None = None  # categories whose linear total is shared in the map's proportions
 
 
 def load_grouping(path: str | Path, labels: list[str]) -> Grouping:
@@ -297,7 +299,8 @@ def load_grouping(path: str | Path, labels: list[str]) -> Grouping:
         with safe_open(str(Path(path).parent.parent / data["linear"]["file"]), framework="numpy") as handle:
             linear = {key: handle.get_tensor(key) for key in ("mu", "sd", "weight", "bias")}
         gate = data["categories"].index(data["linear"]["gate"])
-    return Grouping(data["categories"], np.asarray(data["index"], dtype=np.int64), linear, gate)
+        split = [data["categories"].index(name) for name in data["linear"].get("split_by_map", [])] or None
+    return Grouping(data["categories"], np.asarray(data["index"], dtype=np.int64), linear, gate, split if linear else None)
 
 
 def group(logits: np.ndarray, grouping: Grouping) -> np.ndarray:
@@ -309,9 +312,13 @@ def group(logits: np.ndarray, grouping: Grouping) -> np.ndarray:
         return out
     linear = grouping.linear
     z = ((logits - linear["mu"]) / linear["sd"]) @ linear["weight"] + linear["bias"]
+    summed = out.copy()
     gate = out[:, grouping.gate : grouping.gate + 1]
     rest = [k for k in range(len(grouping.categories)) if k != grouping.gate]
     out[:, rest] = softmax(z) * (1 - gate)
+    if grouping.split:
+        share = summed[:, grouping.split] / np.maximum(summed[:, grouping.split].sum(1, keepdims=True), 1e-12)
+        out[:, grouping.split] = out[:, grouping.split].sum(1, keepdims=True) * share
     return out
 
 

@@ -334,6 +334,7 @@ def add_grouping(
     linear: dict | None = None,
     gate: str | None = None,
     replace: bool = False,
+    split_by_map: list[str] | None = None,
 ) -> Path:
     """Add a fixed map of a head's finest classes to categories (``heads/<head>.<name>.json``).
 
@@ -344,8 +345,9 @@ def add_grouping(
     ``linear`` (``mu``, ``sd``, ``W``, ``b`` and ``categories``; other entries are recorded as its source) is a
     linear head on the head's finest logits for every category but ``gate``, stored as
     ``heads/<head>.<name>.safetensors``: ``gate`` keeps the summed probability and the others become
-    ``softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`` (see ``standalone.group``). ``replace`` overwrites
-    an existing grouping of that name.
+    ``softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`` (see ``standalone.group``). ``split_by_map`` (two or
+    more categories, not the gate) then shares the linear head's total over those categories among them in the
+    proportions of their summed probabilities. ``replace`` overwrites an existing grouping of that name.
     """
     import numpy as np
     from safetensors.numpy import save_file
@@ -370,6 +372,9 @@ def add_grouping(
     if linear is not None:
         if gate not in categories:
             raise ValueError(f"A linear grouping needs a gate category among {list(categories)}, not {gate!r}")
+        split_by_map = list(split_by_map or [])
+        if split_by_map and (len(set(split_by_map)) < 2 or gate in split_by_map or not set(split_by_map) <= set(categories)):
+            raise ValueError(f"split_by_map needs two or more distinct categories other than {gate!r}, among {list(categories)}")
         rest = [c for c in categories if c != gate]
         if [str(c) for c in linear["categories"]] != rest:
             raise ValueError(f"The linear head's categories must be the grouping's without {gate!r}, in order: {rest}")
@@ -392,6 +397,10 @@ def add_grouping(
             "others = softmax(((logits - mu) / sd) @ weight + bias) * (1 - P(gate))",
             "source": {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in source.items()},
         }
+        if split_by_map:
+            data["linear"]["split_by_map"] = split_by_map
+    elif split_by_map:
+        raise ValueError("split_by_map needs a linear grouping")
     elif tensors.exists():
         tensors.unlink()  # a replaced linear grouping's weights
     (folder / file).write_text(json.dumps(data) + "\n")
