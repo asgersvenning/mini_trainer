@@ -159,7 +159,7 @@ def verify_release(release, weights, paths, head=None, threads=4, timing=True) -
     same = (pixels == ref["pixels"]).all(axis=(1, 2, 3))
     report = {
         "images": len(paths),
-        "example_images": paths[:3],
+        "example_images": [Path(p).name for p in paths[:3]],  # names only: no local paths in a published file
         "head": name,
         "threads": threads,
         "preprocessing": {

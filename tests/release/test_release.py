@@ -130,8 +130,8 @@ def test_package_hf_is_ready_only_with_a_licence(checkpoint, release):
     weights, images = checkpoint
     verify_release(release, weights, images, timing=False)
     card = {"title": "Tiny", "summary": "A test release."}
-    assert package_hf(release, "user/tiny", card) == ["card field missing: license"]
-    assert package_hf(release, "user/tiny", {**card, "license": "mit"}) == []
+    assert package_hf(release, "user/tiny", card, example_image=str(images[0])) == ["card field missing: license"]
+    assert package_hf(release, "user/tiny", {**card, "license": "mit"}, example_image=str(images[0])) == []
     assert (release / "predict.py").read_text() == Path(standalone.__file__).read_text()
     assert "## Verification" in (release / "README.md").read_text()
 
@@ -381,15 +381,27 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
         "max_abs_diff": 0.075,
         "note": "acc 0.9",
     }
-    assert package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit", "tags": ["onnx", "bio"]}, checks=[check]) == []
+    verification = json.loads((folder / "verification.json").read_text())
+    assert all("/" not in p for p in verification["example_images"])  # names only
+    verification["example_images"] = [str(images[0])]  # as older verify runs wrote them
+    (folder / "verification.json").write_text(json.dumps(verification))
+    extra = {"pipeline_diagram": "image\n  |\n  v\ntrunk", "references": "- A. B. (2025), *Paper*.", "citation": "@misc{x}"}
+    card = {"title": "T", "summary": "S", "license": "mit", "tags": ["onnx", "bio"], **extra}
+    assert package_hf(folder, "user/tiny", card, example_image=str(images[0]), checks=[check]) == []
+    assert json.loads((folder / "verification.json").read_text())["example_images"] == [Path(images[0]).name]
     text = (folder / "README.md").read_text()
+    assert str(Path(images[0]).parent) not in text
+    split = text.index("## How the model is split")
+    assert text.index("```text\nimage\n  |\n  v\ntrunk\n```", split) < text.index("The **trunk**", split)
+    assert text.index("## References\n\n- A. B. (2025), *Paper*.") < text.index("## Citation")
     assert "trunk_fp16.onnx" not in text and "The **trunk** (`trunk.onnx`, `trunk.safetensors`)" in text
     assert text.count("  - onnx") == 1 and text.index("  - onnx") < text.index("  - bio") < text.index("  - safetensors")
     assert "framed `margin`" in text
     assert "| all crops | 1,234 | `margin` | 99.950% | 0.075 (logits) | acc 0.9 |" in text
     (folder / "__pycache__").mkdir()
     (folder / "__pycache__/predict.cpython-314.pyc").write_bytes(b"x")
-    problems = package_hf(folder, "user/tiny", {"title": "T", "summary": "S", "license": "mit"}, checks=[{**check, "images": 5}])
+    card = {"title": "T", "summary": "S", "license": "mit"}
+    problems = package_hf(folder, "user/tiny", card, example_image=str(images[0]), checks=[{**check, "images": 5}])
     assert len(problems) == 1 and "bytecode cache" in problems[0]
     assert [c["images"] for c in json.loads((folder / "verification.json").read_text())["extra_checks"]] == [5]
     config = json.loads((folder / "config.json").read_text())

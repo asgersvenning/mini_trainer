@@ -102,7 +102,7 @@ def run():
     p.add_argument("--release", required=True)
     p.add_argument("--repo-id", required=True, help="Hugging Face repository, e.g. user/model")
     p.add_argument("--card", required=True, help="JSON: title, summary, license, training, results, limitations, citation")
-    p.add_argument("--example-image", help="image predict.py is test-run on (default: one from verification.json)")
+    p.add_argument("--example-image", help="image predict.py is test-run on (verification.json keeps file names only)")
     p.add_argument("--check", action="append", default=[], help="JSON file: a further check of predict.py for the card (repeatable)")
 
     args = parser.parse_args()

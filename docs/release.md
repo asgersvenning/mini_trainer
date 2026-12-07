@@ -8,7 +8,7 @@ raw-forward graph export; `mt_release` is the deployment package built on the sa
 ```bash
 mt_release export --weights last.pt --output release/ --ranks species,genus,family \
     --head-name main --images test-images.txt          # writes the release, then verifies it
-mt_release package-hf --release release/ --repo-id user/model --card card.json
+mt_release package-hf --release release/ --repo-id user/model --card card.json --example-image crop.jpg
 ```
 
 `--images` is a folder, a text file of paths or a JSON list (or `{"path": [...]}`); 300 are sampled
@@ -96,8 +96,8 @@ with mini_trainer, not accuracy.
 
 `package-hf` copies `predict.py`, writes `README.md` from the release, `verification.json` and a card
 file, refreshes the hashes, runs `predict.py` in an isolated interpreter (it must not import torch,
-timm or mini_trainer), and prints `hf upload <repo-id> <folder> . --repo-type model`. `--check FILE`
-(repeatable; `description`, `images`, `framing`, `top1_agreement`, `max_abs_diff`, optional `quantity`
+timm or mini_trainer) on `--example-image`, and prints `hf upload <repo-id> <folder> . --repo-type model`.
+`--check FILE` (repeatable; `description`, `images`, `framing`, `top1_agreement`, `max_abs_diff`, optional `quantity`
 (default `logits`) and `note`) records a further check of `predict.py`, such as the default framing on a full dataset, in
 `verification.json` and the card's Verification section. The card file is
 JSON written by the model's owner:
@@ -106,8 +106,12 @@ JSON written by the model's owner:
 {"title": "...", "summary": "...", "license": "other", "license_name": "...", "license_link": "LICENSE.md",
  "license_files": ["path/to/LICENSE.md"], "license_section": "...", "base_model": "...", "tags": ["..."],
  "training": "...", "results": [{"claim": "...", "source": "where the number is recorded"}],
- "limitations": ["..."], "citation": "@misc{...}", "sections_file": "path/to/guide.md"}
+ "limitations": ["..."], "references": "- ...", "citation": "@misc{...}", "sections_file": "path/to/guide.md",
+ "pipeline_diagram": "image\n  |\n  v\ntrunk ..."}
 ```
+
+`pipeline_diagram` (optional, plain text) opens "How the model is split" as a text block; `references`
+(optional, markdown) becomes a "References" section before "Citation".
 
 `sections_file` (optional) is a markdown file that replaces the generated "Quick start" section, for a
 release with its own usage guide.

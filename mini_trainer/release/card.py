@@ -2,8 +2,9 @@
 
 The card is generated from the release itself (files, sizes, preprocessing, heads, verification) and
 from a small JSON file the model's owner writes: title, summary, licence, training, results with their
-sources, limitations, citation. The licence is never guessed: without one the folder is reported as
-not ready. :func:`package_hf` ends with the one command that would upload the folder.
+sources, limitations, references, citation, an optional text diagram of the prediction pipeline. The
+licence is never guessed: without one the folder is reported as not ready. :func:`package_hf` ends with the
+one command that would upload the folder.
 """
 
 import json
@@ -128,6 +129,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "",
         "## How the model is split",
         "",
+        *((["```text", card["pipeline_diagram"].strip("\n"), "```", ""]) if card.get("pipeline_diagram") else []),
         f"The **trunk** ({trunk_files}) maps an image to `features`, the",
         "classifier's input, and to `embedding`, the default head's L2-normalised embedding (useful for retrieval and",
         "few-shot use on its own). A **head** (`heads/<name>.safetensors`) holds an optional hidden layer, one unit",
@@ -148,7 +150,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "|---|---|---|",
         *head_rows,
         "",
-        *((["Groupings (fixed maps of a head's finest classes to categories):", "", *grouping_lines, ""]) if grouping_lines else []),
+        *((["Groupings (a head's finest classes to categories):", "", *grouping_lines, ""]) if grouping_lines else []),
         "## Preprocessing",
         "",
         f"Outside the graph: {prep['reader']} (`read_square` in `predict.py`). Inside the graph: {prep['in_graph']}",
@@ -205,6 +207,8 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         card.get("license_section", "**Not decided.** The model's owner must set the licence before release."),
         "",
     ]
+    if card.get("references"):
+        lines += ["## References", "", card["references"].strip(), ""]
     if "citation" in card:
         lines += ["## Citation", "", "```bibtex", card["citation"].strip(), "```", ""]
     return "\n".join(lines)
@@ -235,6 +239,10 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     config = json.loads((folder / "config.json").read_text())
     verification_path = folder / "verification.json"
     verification = json.loads(verification_path.read_text()) if verification_path.exists() else {}
+    local_examples = [p for p in verification.get("example_images", []) if Path(p).is_absolute()]
+    if local_examples:  # older verify runs recorded absolute paths
+        verification["example_images"] = [Path(p).name for p in verification["example_images"]]  # names only
+        verification_path.write_text(json.dumps(verification, indent=2) + "\n")
     if checks and verification:
         required = ("description", "images", "framing", "top1_agreement", "max_abs_diff")
         for check in checks:
@@ -259,8 +267,8 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     caches = sorted(path for path in config["files"] if "__pycache__/" in path or path.endswith(".pyc"))
     problems += [f"bytecode cache in the release (importing predict.py from it writes one; use python -B): {path}" for path in caches]
     problems += [f"missing file: {path}" for path in missing]
-    image = example_image or next((p for p in verification.get("example_images", []) if Path(p).is_file()), None)
-    failure = check_predict_runs(folder, image) if image else "no example image to run predict.py on"
+    image = example_image or next((p for p in local_examples if Path(p).is_file()), None)
+    failure = check_predict_runs(folder, image) if image else "no example image to run it on: pass --example-image"
     if failure:
         problems.append(f"predict.py did not run standalone: {failure}")
     print(f"\nTo upload (the owner runs this; nothing has been uploaded):\n  hf upload {repo_id} {folder} . --repo-type model")
