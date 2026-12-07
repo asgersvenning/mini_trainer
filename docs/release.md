@@ -110,7 +110,8 @@ JSON written by the model's owner:
  "pipeline_diagram": "image\n  |\n  v\ntrunk ..."}
 ```
 
-`pipeline_diagram` (optional, plain text) opens "How the model is split" as a text block; `references`
+`pipeline_image` (optional, an image file, e.g. SVG) is copied into the folder and opens "How the model is split";
+`pipeline_diagram` (optional, plain text) follows it as a text block; `references`
 (optional, markdown) becomes a "References" section before "Citation".
 
 `sections_file` (optional) is a markdown file that replaces the generated "Quick start" section, for a

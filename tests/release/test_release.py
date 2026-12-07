@@ -385,14 +385,18 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
     assert all("/" not in p for p in verification["example_images"])  # names only
     verification["example_images"] = [str(images[0])]  # as older verify runs wrote them
     (folder / "verification.json").write_text(json.dumps(verification))
-    extra = {"pipeline_diagram": "image\n  |\n  v\ntrunk", "references": "- A. B. (2025), *Paper*.", "citation": "@misc{x}"}
+    svg = tmp_path / "pipe.svg"
+    svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    extra = {"pipeline_image": str(svg), "pipeline_diagram": "image\n  |\n  v\ntrunk", "references": "- A. B. (2025), *Paper*.", "citation": "@misc{x}"}
     card = {"title": "T", "summary": "S", "license": "mit", "tags": ["onnx", "bio"], **extra}
     assert package_hf(folder, "user/tiny", card, example_image=str(images[0]), checks=[check]) == []
     assert json.loads((folder / "verification.json").read_text())["example_images"] == [Path(images[0]).name]
     text = (folder / "README.md").read_text()
     assert str(Path(images[0]).parent) not in text
     split = text.index("## How the model is split")
-    assert text.index("```text\nimage\n  |\n  v\ntrunk\n```", split) < text.index("The **trunk**", split)
+    assert text.index("![Prediction pipelines](pipe.svg)", split) < text.index("```text\nimage", split) < text.index("The **trunk**", split)
+    assert (folder / "pipe.svg").read_text() == svg.read_text()
+    assert "pipe.svg" in json.loads((folder / "config.json").read_text())["files"]
     assert text.index("## References\n\n- A. B. (2025), *Paper*.") < text.index("## Citation")
     assert "trunk_fp16.onnx" not in text and "The **trunk** (`trunk.onnx`, `trunk.safetensors`)" in text
     assert text.count("  - onnx") == 1 and text.index("  - onnx") < text.index("  - bio") < text.index("  - safetensors")

@@ -2,7 +2,7 @@
 
 The card is generated from the release itself (files, sizes, preprocessing, heads, verification) and
 from a small JSON file the model's owner writes: title, summary, licence, training, results with their
-sources, limitations, references, citation, an optional text diagram of the prediction pipeline. The
+sources, limitations, references, citation, an optional diagram of the prediction pipeline. The
 licence is never guessed: without one the folder is reported as not ready. :func:`package_hf` ends with the
 one command that would upload the folder.
 """
@@ -129,6 +129,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "",
         "## How the model is split",
         "",
+        *([f"![Prediction pipelines]({Path(card['pipeline_image']).name})", ""] if card.get("pipeline_image") else []),
         *((["```text", card["pipeline_diagram"].strip("\n"), "```", ""]) if card.get("pipeline_diagram") else []),
         f"The **trunk** ({trunk_files}) maps an image to `features`, the",
         "classifier's input, and to `embedding`, the default head's L2-normalised embedding (useful for retrieval and",
@@ -251,7 +252,7 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
         new = {check["description"] for check in checks}
         verification["extra_checks"] = [c for c in verification.get("extra_checks", []) if c["description"] not in new] + checks
         verification_path.write_text(json.dumps(verification, indent=2) + "\n")
-    for name in card.get("license_files", []):
+    for name in [*card.get("license_files", []), *([card["pipeline_image"]] if card.get("pipeline_image") else [])]:
         shutil.copyfile(name, folder / Path(name).name)
     shutil.copyfile(Path(__file__).with_name("standalone.py"), folder / "predict.py")
     write_config(folder, config)  # file hashes now include predict.py and any licence files
