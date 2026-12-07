@@ -387,7 +387,8 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
     (folder / "verification.json").write_text(json.dumps(verification))
     svg = tmp_path / "pipe.svg"
     svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
-    extra = {"pipeline_image": str(svg), "pipeline_diagram": "image\n  |\n  v\ntrunk", "references": "- A. B. (2025), *Paper*.", "citation": "@misc{x}"}
+    extra = {"pipeline_image": str(svg), "pipeline_diagram": "image\n  |\n  v\ntrunk"}
+    extra |= {"references": "- A. B. (2025), *Paper*.", "citation": "@misc{x}"}
     card = {"title": "T", "summary": "S", "license": "mit", "tags": ["onnx", "bio"], **extra}
     assert package_hf(folder, "user/tiny", card, example_image=str(images[0]), checks=[check]) == []
     assert json.loads((folder / "verification.json").read_text())["example_images"] == [Path(images[0]).name]
