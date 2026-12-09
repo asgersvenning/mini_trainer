@@ -30,6 +30,7 @@ frozen trunk.
 | `heads/<name>.safetensors` | `direction` (unit prototypes), `magnitude` (g), `bias` (b), `hidden.*`, `parent.<k>` (each node's parent at rank k + 1); metadata: ranks, sizes, `magnitude_after_angle` |
 | `heads/<name>.json` | rank names and labels in output order |
 | `heads/<name>.<grouping>.json` | optional: categories and each finest class's category (`add-grouping`) |
+| `heads/<name>.backoff.safetensors` | optional: `threshold.<k>`, one back-off threshold per taxon at rank k; metadata: how they were set (`add-backoff`) |
 | `model.safetensors` | trunk and default head in one file (`trunk.*`, `head.*`), tensors identical to the separate files |
 | `model.onnx` (+ `.onnx.data`) | trunk and default head in one graph -> `embedding`, `logits_<rank>` (mini_trainer's eval outputs) |
 | `config.json` | preprocessing, trunk (backbone, sha256 of its weights), heads, every file's size and sha256 |
@@ -68,6 +69,20 @@ must be the head's finest labels in order.
 `softmax(((logits - mu) / sd) @ W + b) * (1 - P(gate))`. `--split-by-map A,B` then shares the linear
 head's total over A and B between them in the proportions of their summed probabilities. `--replace`
 overwrites a grouping.
+
+## Back-off thresholds
+
+```bash
+mt_release add-backoff --release release/ --thresholds theta.npz --info how.json   # theta_0 ... theta_<R-1>
+```
+
+One threshold per taxon at each rank of a head, finest rank first (`inf`: never answered at that taxon).
+`predict.py --backoff` answers at the first rank whose top taxon's probability reaches its threshold and adds
+`backoff_rank`, `backoff_taxon`, `backoff_probability` to the CSV (`none` and the coarsest rank's top taxon when no
+rank does). In Python: `load_backoff(file, sizes)`, then `back_off_logits(score(features, head)[1], backoff)` ->
+(rank, taxon, probability) per image, rank -1 for none; `Release(...).backoff` is the default head's. The
+thresholds belong to the unrestricted head, so `--backoff` with `--taxa` is refused. `--info` (JSON) is stored in
+the file's metadata; the card key `backoff` (markdown) is added to the card's "Back-off" section.
 
 Supported: normalised (cosine) `Classifier` and leaf-aggregated `HierarchicalClassifier` heads,
 square-crop preprocessing (`resize_method="crop"`). Other heads and preprocessing are refused.

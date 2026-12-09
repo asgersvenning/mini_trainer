@@ -8,6 +8,7 @@ release runs with ``pip install onnxruntime numpy pillow safetensors``:
     python predict.py photos/ --taxa my_taxa.txt             # answer only among these taxa (one per line)
     python predict.py photo.jpg --head moths --trunk trunk_fp16.onnx
     python predict.py crops/ --framing square               # pad to a square instead of the release's framing
+    python predict.py photo.jpg --backoff                    # also the finest rank it is confident about
 
     from predict import Release, restrict
     release = Release("path/to/release")
@@ -15,6 +16,7 @@ release runs with ``pip install onnxruntime numpy pillow safetensors``:
     head, missing = restrict(release.head, ["Noctuidae", "Agrotis segetum"])
     results = release.predict(["photo.jpg"], head=head)    # renormalised over the listed taxa
     features, embedding = release.embed(["photo.jpg"])      # embedding: L2-normalised, cosine = dot product
+    results = release.predict(["photo.jpg"], backoff=True)  # adds "backoff": (rank or None, label, probability)
 
 A release splits the model in two. The **trunk** maps a square uint8 image to ``features`` (what the
 classifier reads) and ``embedding`` (the default head's normalised embedding). A **head** is a safetensors
@@ -23,6 +25,11 @@ file: an optional hidden layer, one unit prototype per class with a learned magn
 head exactly: ``logit = sqrt(D - 2) * asin(clamp(g * cos)) + b`` (or ``g * sqrt(D - 2) * asin(clamp(cos)) + b``
 when the head was trained with ``magnitude_after_angle``), and each coarser rank is the logsumexp of
 its children, so ``softmax`` of any rank is that rank's marginal probability.
+
+A head may come with **back-off thresholds** (``heads/<head>.backoff.safetensors``, :func:`load_backoff`): one per
+taxon and rank. The back-off answer is the first rank, finest first, whose top taxon's probability reaches that taxon's
+threshold (:func:`back_off_logits` on what :func:`score` returns); when no rank does, rank -1 and the coarsest rank's
+top taxon.
 """
 
 from __future__ import annotations
@@ -254,6 +261,50 @@ def softmax(logits: np.ndarray) -> np.ndarray:
     return z / z.sum(axis=1, keepdims=True)
 
 
+@dataclass
+class Backoff:
+    """Per-taxon thresholds of a head, finest rank first: ``thresholds[r][i]`` for taxon ``i`` at rank ``r`` (``inf``:
+    never answered at that taxon). ``info`` is how they were set (calibration data, target precision...)."""
+
+    thresholds: list[np.ndarray]
+    info: dict = field(default_factory=dict)
+
+
+def load_backoff(path: str | Path, sizes: list[int] | None = None) -> Backoff:
+    """Read a back-off file written by ``mt_release add-backoff`` (``sizes``: the head's, checked when given)."""
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="numpy") as handle:
+        info = json.loads(handle.metadata()["mini_trainer_backoff"])
+        thresholds = [handle.get_tensor(f"threshold.{r}") for r in range(len(info["ranks"]))]
+    if sizes is not None and [len(t) for t in thresholds] != list(sizes):
+        raise ValueError(f"{path}: thresholds for {[len(t) for t in thresholds]} taxa per rank; the head has {list(sizes)}")
+    return Backoff(thresholds, info)
+
+
+def back_off(top: list[np.ndarray], probability: list[np.ndarray], backoff: Backoff) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per image, the first rank ``r`` (finest first) whose top taxon ``top[r]`` has ``probability[r] >= threshold``.
+
+    ``top[r]``, ``probability[r]``: the top taxon at rank ``r`` and its probability, per image. Returns (rank, taxon,
+    probability) per image; rank ``-1`` (no rank confident) with the coarsest rank's top taxon and probability.
+    """
+    rank = np.full(len(top[0]), -1, dtype=np.int64)
+    taxon, prob = np.asarray(top[-1], dtype=np.int64).copy(), np.asarray(probability[-1]).copy()
+    todo = np.ones(len(rank), dtype=bool)
+    for r, (t, p, threshold) in enumerate(zip(top, probability, backoff.thresholds)):
+        hit = todo & (p >= threshold[t])
+        rank[hit], taxon[hit], prob[hit] = r, t[hit], p[hit]
+        todo &= ~hit
+    return rank, taxon, prob
+
+
+def back_off_logits(ranks: list[np.ndarray], backoff: Backoff) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`back_off` on the logits per rank that :func:`score` returns (each rank's softmax, its top taxon)."""
+    probabilities = [softmax(logits) for logits in ranks]
+    tops = [p.argmax(axis=1) for p in probabilities]
+    return back_off(tops, [p[np.arange(len(p)), t] for p, t in zip(probabilities, tops)], backoff)
+
+
 # ---------------------------------------------------------------------------------------------- release
 def onnx_session(path: str | Path, threads: int | None = None):
     """An onnxruntime session on CUDA when available, else CPU."""
@@ -348,6 +399,7 @@ class Release:
         spec = self.config["heads"][head or self.config["default_head"]]
         self.head = load_head(self.folder / spec["file"], self.folder / spec["labels"])
         self.groupings = {name: load_grouping(self.folder / file, self.head.labels[0]) for name, file in spec.get("groupings", {}).items()}
+        self.backoff = load_backoff(self.folder / spec["backoff"], self.head.sizes) if "backoff" in spec else None
 
     def pixels(self, paths) -> np.ndarray:
         return np.stack([read_square(path, self.read_size, self.framing) for path in paths])
@@ -357,10 +409,21 @@ class Release:
         features, embedding = self.session.run(["features", "embedding"], {"images": self.pixels(paths)})
         return features, embedding
 
-    def predict(self, paths, top: int = 1, head: Head | None = None) -> list[dict]:
+    def predict(self, paths, top: int = 1, head: Head | None = None, backoff: bool = False) -> list[dict]:
         """Top-``top`` (label, probability) per rank, then per grouping, and image; ``head`` overrides the ranks (e.g.
-        a :func:`subset`). Groupings always read the release's own head, so a restriction does not change them."""
+        a :func:`subset`). Groupings always read the release's own head, so a restriction does not change them.
+
+        ``backoff=True`` adds ``"backoff": (rank, label, probability)``, the finest confident rank (:func:`back_off`),
+        or ``(None, label, probability)`` with the coarsest rank's top taxon when no rank is confident. The thresholds
+        were set on the release's own head, so ``backoff`` with another ``head`` is refused.
+        """
         head = head or self.head
+        if backoff and self.backoff is None:
+            raise ValueError("this release's head has no back-off thresholds")
+        if backoff and head is not self.head:
+            raise ValueError(
+                "back-off thresholds belong to the release's own head; a restricted head changes the probabilities they were set on"
+            )
         features, _ = self.embed(paths)
         _, ranks = score(features, head)
         outputs = [(name, softmax(rank), labels) for rank, name, labels in zip(ranks, head.ranks, head.labels or [None] * len(head.ranks))]
@@ -372,6 +435,9 @@ class Release:
             best = np.argsort(-probabilities, axis=1)[:, :top]
             for result, row, index in zip(results, probabilities, best):
                 result[name] = [(labels[i] if labels else int(i), float(row[i])) for i in index]
+        if backoff:
+            for result, r, t, p in zip(results, *back_off_logits(ranks, self.backoff)):
+                result["backoff"] = (head.ranks[r] if r >= 0 else None, head.labels[r][t] if head.labels else int(t), float(p))
         return results
 
 
@@ -455,6 +521,11 @@ def main():
     parser.add_argument(
         "--taxa", default=None, help="text file, one taxon per line (any rank): answer only among them (groupings are not restricted)"
     )
+    parser.add_argument(
+        "--backoff",
+        action="store_true",
+        help="also report the finest rank whose top taxon reaches its back-off threshold (needs the head's thresholds; not with --taxa)",
+    )
     parser.add_argument("--batch", type=int, default=32, help="images per trunk pass (default: 32)")
     parser.add_argument("--csv", default=None, help="write top-1 label and probability per rank (and grouping), one row per image")
     framings = "; ".join(f"'{name}': {text}" for name, text in FRAMINGS.items()).replace("%", "%%")
@@ -467,6 +538,10 @@ def main():
     args = parser.parse_args()
     release = Release(args.release, head=args.head, trunk=args.trunk, framing=args.framing)
     head = release.head
+    if args.backoff and args.taxa:
+        parser.error("--backoff thresholds were set on the whole head; they do not apply to the probabilities of a --taxa list")
+    if args.backoff and release.backoff is None:
+        parser.error("this head has no back-off thresholds")
     if args.taxa:
         head, missing = restrict(head, read_taxa(args.taxa))
         if missing:
@@ -476,16 +551,27 @@ def main():
         writer = csv.writer(handle) if handle else None
         if writer:
             names = list(head.ranks) + list(release.groupings)
-            writer.writerow(["path"] + [column for name in names for column in (name, f"{name}_probability")])
+            backoff_columns = ["backoff_rank", "backoff_taxon", "backoff_probability"] if args.backoff else []
+            writer.writerow(["path"] + [column for name in names for column in (name, f"{name}_probability")] + backoff_columns)
         for start in range(0, len(paths), args.batch):
             batch = paths[start : start + args.batch]
-            for path, result in zip(batch, release.predict(batch, top=args.top, head=head)):
+            for path, result in zip(batch, release.predict(batch, top=args.top, head=head, backoff=args.backoff)):
+                answer = result.pop("backoff", None)
                 if writer:
-                    writer.writerow([path] + [v for name in names for v in (result[name][0][0], f"{result[name][0][1]:.6f}")])
+                    row = [path] + [v for name in names for v in (result[name][0][0], f"{result[name][0][1]:.6f}")]
+                    if answer:
+                        row += [answer[0] or "none", answer[1], f"{answer[2]:.6f}"]
+                    writer.writerow(row)
                     continue
                 print(path)
                 for rank, candidates in result.items():
                     print(f"  {rank:10s} " + ", ".join(f"{label} {p:.3f}" for label, p in candidates))
+                if answer:
+                    rank, label, p = answer
+                    print(
+                        f"  {'backoff':10s} "
+                        + (f"{rank}: {label} {p:.3f}" if rank else f"none confident (top {head.ranks[-1]}: {label} {p:.3f})")
+                    )
     if args.csv:
         print(f"{len(paths)} images -> {args.csv}")
 

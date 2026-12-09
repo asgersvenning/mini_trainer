@@ -411,3 +411,56 @@ def test_card_lists_present_files_framing_tags_and_extra_checks(checkpoint, tmp_
     assert [c["images"] for c in json.loads((folder / "verification.json").read_text())["extra_checks"]] == [5]
     config = json.loads((folder / "config.json").read_text())
     assert "| all crops | 5 |" in model_card(config, json.loads((folder / "verification.json").read_text()), {}, folder)
+
+
+def test_back_off_answers_at_the_first_confident_rank():
+    backoff = standalone.Backoff([np.array([0.9, np.inf]), np.array([0.6, 0.6]), np.array([np.inf])])
+    top = [np.array([0, 1, 0, 1]), np.array([0, 1, 1, 0]), np.array([0, 0, 0, 0])]
+    p = [np.array([0.95, 0.99, 0.5, 0.5]), np.array([0.97, 0.7, 0.55, 0.59]), np.array([1.0, 1.0, 0.8, 0.9])]
+    rank, taxon, prob = standalone.back_off(top, p, backoff)
+    assert rank.tolist() == [0, 1, -1, -1]  # inf: never at that taxon; no rank confident: -1 and the coarsest top
+    assert taxon.tolist() == [0, 1, 0, 0] and prob.tolist() == [0.95, 0.7, 0.8, 0.9]
+
+
+def test_backoff_thresholds_in_a_release(checkpoint, release, tmp_path, monkeypatch):
+    import csv
+    import shutil
+    import sys
+
+    from mini_trainer.release import add_backoff
+    from mini_trainer.release.card import model_card
+
+    _, images = checkpoint
+    folder = shutil.copytree(release, tmp_path / "release")
+    with pytest.raises(ValueError, match="One threshold per taxon"):
+        add_backoff(folder, [np.zeros(6), np.zeros(2), np.zeros(2)], head="tiny")
+    never = [np.full(6, np.inf), np.full(3, np.inf), np.full(2, np.inf)]
+    add_backoff(folder, never, head="tiny", info={"target": 0.95})
+    with pytest.raises(FileExistsError):
+        add_backoff(folder, never, head="tiny")
+    model = standalone.Release(folder, head="tiny")
+    assert model.backoff.info["target"] == 0.95
+    plain = model.predict(images[:3])
+    for got, want in zip(model.predict(images[:3], backoff=True), plain):
+        assert got["backoff"] == (None, *want["family"][0])  # no rank confident: the top family
+    add_backoff(folder, [np.full(6, np.inf), np.zeros(3), np.zeros(2)], head="tiny", replace=True)
+    model = standalone.Release(folder, head="tiny")
+    for got, want in zip(model.predict(images[:3], backoff=True), plain):
+        assert got["backoff"][0] == "genus" and got["backoff"][1:] == pytest.approx(want["genus"][0], abs=1e-6)
+    local, _ = standalone.restrict(model.head, ["g1"])
+    with pytest.raises(ValueError, match="restricted head"):
+        model.predict(images[:1], head=local, backoff=True)
+    out = tmp_path / "p.csv"
+    monkeypatch.setattr(sys, "argv", ["predict.py", images[0], "--release", str(folder), "--head", "tiny", "--backoff", "--csv", str(out)])
+    standalone.main()
+    rows = list(csv.reader(out.open()))
+    assert rows[0][-3:] == ["backoff_rank", "backoff_taxon", "backoff_probability"] and rows[1][-3] == "genus"
+    taxa = tmp_path / "taxa.txt"
+    taxa.write_text("g1\n")
+    monkeypatch.setattr(
+        sys, "argv", ["predict.py", images[0], "--release", str(folder), "--head", "tiny", "--backoff", "--taxa", str(taxa)]
+    )
+    with pytest.raises(SystemExit):
+        standalone.main()
+    text = model_card(json.loads((folder / "config.json").read_text()), {}, {"backoff": "Numbers."}, folder)
+    assert "`heads/tiny.backoff.safetensors`" in text and "## Back-off (`predict.py --backoff`)" in text and "Numbers." in text

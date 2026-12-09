@@ -2,7 +2,8 @@
 
 The card is generated from the release itself (files, sizes, preprocessing, heads, verification) and
 from a small JSON file the model's owner writes: title, summary, licence, training, results with their
-sources, limitations, references, citation, an optional diagram of the prediction pipeline. The
+sources, limitations, references, citation, an optional diagram of the prediction pipeline, a note on a head's back-off
+thresholds (``backoff``). The
 licence is never guessed: without one the folder is reported as not ready. :func:`package_hf` ends with the
 one command that would upload the folder.
 """
@@ -60,7 +61,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
     front += [f"  - {tag}" for tag in tags] + ["---", ""]
     head_rows = [
         f"| `{name}` | {', '.join(f'{rank} ({n:,})' for rank, n in zip(h['ranks'], h['sizes']))} | "
-        + ", ".join(f"`{f}`" for f in (h["file"], h["labels"], *grouping_files(folder, h)))
+        + ", ".join(f"`{f}`" for f in (h["file"], h["labels"], *grouping_files(folder, h), *([h["backoff"]] if "backoff" in h else [])))
         + " |"
         for name, h in heads.items()
     ]
@@ -107,6 +108,20 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
     ]
     if "sections_file" in card:  # the owner's own guide replaces the quick start
         quick_start = [Path(card["sections_file"]).read_text().strip()]
+    backoff = []
+    for name, h in heads.items():
+        if "backoff" in h:
+            backoff += [
+                "## Back-off (`predict.py --backoff`)",
+                "",
+                f"`{h['backoff']}` holds one threshold per taxon at each rank of the `{name}` head. With `--backoff`,",
+                f"`predict.py` also answers at the first rank, {h['ranks'][0]} first, whose top taxon's probability reaches that",
+                f"taxon's threshold, or says that no rank does (and gives the top {h['ranks'][-1]}). In Python:",
+                "`rank, taxon, p = back_off_logits(score(features, release.head)[1], release.backoff)` (rank -1: none).",
+                "It is not defined for a taxon list (`--taxa`), whose renormalised probabilities the thresholds were not set on.",
+                "",
+                *([card["backoff"].strip(), ""] if card.get("backoff") else []),
+            ]
     single = []
     if {"model.safetensors", "model.onnx"} <= set(config["files"]):
         single = [
@@ -127,6 +142,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
         "",
         *quick_start,
         "",
+        *backoff,
         "## How the model is split",
         "",
         *([f"![Prediction pipelines]({Path(card['pipeline_image']).name})", ""] if card.get("pipeline_image") else []),

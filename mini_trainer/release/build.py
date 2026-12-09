@@ -407,3 +407,37 @@ def add_grouping(
     spec.setdefault("groupings", {})[name] = file
     write_config(folder, config)
     return folder
+
+
+def add_backoff(release: str | Path, thresholds, head: str | None = None, info: dict | None = None, replace: bool = False) -> Path:
+    """Add per-taxon back-off thresholds to a head (``heads/<head>.backoff.safetensors``).
+
+    ``thresholds[r][i]`` is the lowest probability at which the head's top taxon ``i`` at rank ``r`` (finest first) is
+    answered (``inf``: never). ``predict.py --backoff`` answers at the first rank whose top taxon reaches its
+    threshold (``standalone.back_off``). ``info`` (JSON) records how they were set: calibration data, target...
+    """
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    folder = Path(release)
+    config = json.loads((folder / "config.json").read_text())
+    head = head or config["default_head"]
+    spec = config["heads"][head]
+    if "backoff" in spec and not replace:
+        raise FileExistsError(f"Head {head!r} already has back-off thresholds")
+    arrays = [np.ascontiguousarray(t, dtype=np.float64) for t in thresholds]
+    if [len(t) for t in arrays] != list(spec["sizes"]) or any(t.ndim != 1 for t in arrays):
+        raise ValueError(f"One threshold per taxon and rank: head {head!r} has {spec['sizes']}, not {[t.shape for t in arrays]}")
+    if any(np.isnan(t).any() or (t[np.isfinite(t)] < 0).any() for t in arrays):
+        raise ValueError("Thresholds must be probabilities, or inf for never")
+    file = f"heads/{head}.backoff.safetensors"
+    meta = {"ranks": spec["ranks"], "rule": "answer at the first rank, finest first, whose top taxon's probability >= its threshold"}
+    meta.update(info or {})
+    save_file(
+        {f"threshold.{r}": t for r, t in enumerate(arrays)},
+        str(folder / file),
+        metadata={"format": "np", "mini_trainer_backoff": json.dumps(meta)},
+    )
+    spec["backoff"] = file
+    write_config(folder, config)
+    return folder

@@ -3,6 +3,7 @@
     mt_release export     --weights last.pt --output release/ --ranks species,genus,family --images test.txt
     mt_release add-head   --weights head.pt --release release/ --name moths --images moths.txt
     mt_release add-grouping --release release/ --name groups --map groups.json
+    mt_release add-backoff --release release/ --thresholds theta.npz
     mt_release verify     --weights last.pt --release release/ --images test.txt
     mt_release package-hf --release release/ --repo-id user/model --card card.json
 
@@ -98,6 +99,13 @@ def run():
     g.add_argument("--replace", action="store_true", help="overwrite an existing grouping of this name")
     g.add_argument("--split-by-map", help="with --linear: comma-separated categories whose total is shared in the map's proportions")
 
+    b = sub.add_parser("add-backoff", help="add per-taxon back-off thresholds to a head (predict.py --backoff)")
+    b.add_argument("--release", required=True)
+    b.add_argument("--thresholds", required=True, help="npz: theta_0 ... theta_<R-1>, one threshold per taxon at each rank, finest first")
+    b.add_argument("--head", help="head (default: the release's default head)")
+    b.add_argument("--info", help="JSON file: how the thresholds were set (calibration data, target...), stored with them")
+    b.add_argument("--replace", action="store_true", help="overwrite the head's existing thresholds")
+
     p = sub.add_parser("package-hf", help="write README.md and predict.py, check, print the upload command")
     p.add_argument("--release", required=True)
     p.add_argument("--repo-id", required=True, help="Hugging Face repository, e.g. user/model")
@@ -140,6 +148,15 @@ def run():
             replace=args.replace,
             split_by_map=args.split_by_map.split(",") if args.split_by_map else None,
         )
+    elif args.command == "add-backoff":
+        import numpy as np
+
+        from .build import add_backoff
+
+        with np.load(args.thresholds, allow_pickle=False) as npz:
+            thresholds = [npz[f"theta_{r}"] for r in range(sum(k.startswith("theta_") for k in npz.files))]
+        info = json.loads(Path(args.info).read_text()) if args.info else None
+        add_backoff(args.release, thresholds, head=args.head, info=info, replace=args.replace)
     elif args.command == "verify":
         args.no_verify = False
         _verify(args, args.release, head=args.head)
