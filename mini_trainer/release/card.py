@@ -114,9 +114,9 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
             backoff += [
                 "## Back-off (`predict.py --backoff`)",
                 "",
-                f"`{h['backoff']}` holds one threshold per taxon at each rank of the `{name}` head. With `--backoff`,",
-                f"`predict.py` also answers at the first rank, {h['ranks'][0]} first, whose top taxon's probability reaches that",
-                f"taxon's threshold, or says that no rank does (and gives the top {h['ranks'][-1]}). In Python:",
+                f"`{h['backoff']}` holds the `{name}` head's back-off thresholds, stored per taxon at each rank. With",
+                f"`--backoff`, `predict.py` also answers at the first rank, {h['ranks'][0]} first, whose top taxon's probability",
+                f"reaches its threshold, or says that no rank does (and gives the top {h['ranks'][-1]}). In Python:",
                 "`rank, taxon, p = back_off_logits(score(features, release.head)[1], release.backoff)` (rank -1: none).",
                 "It is not defined for a taxon list (`--taxa`), whose renormalised probabilities the thresholds were not set on.",
                 "",
