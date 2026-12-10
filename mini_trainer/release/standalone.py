@@ -514,7 +514,8 @@ def read_taxa(path: str | Path) -> list[str]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("images", nargs="+", help="image files or folders (searched recursively)")
-    parser.add_argument("--release", default=str(Path(__file__).resolve().parent), help="release folder (default: this file's)")
+    # absolute(), not resolve(): in a Hugging Face cache snapshot this file links into blobs/, away from config.json
+    parser.add_argument("--release", default=str(Path(__file__).absolute().parent), help="release folder (default: this file's)")
     parser.add_argument("--head", default=None, help="head name in config.json (default: its default_head)")
     parser.add_argument("--trunk", default=None, help="trunk graph, e.g. trunk_fp16.onnx (default: config)")
     parser.add_argument("--top", type=int, default=1)
@@ -527,6 +528,7 @@ def main():
         help="also report the finest rank whose top taxon reaches its back-off threshold (needs the head's thresholds; not with --taxa)",
     )
     parser.add_argument("--batch", type=int, default=32, help="images per trunk pass (default: 32)")
+    parser.add_argument("--threads", type=int, default=None, help="CPU threads for onnxruntime (default: its own, usually all cores)")
     parser.add_argument("--csv", default=None, help="write top-1 label and probability per rank (and grouping), one row per image")
     framings = "; ".join(f"'{name}': {text}" for name, text in FRAMINGS.items()).replace("%", "%%")
     parser.add_argument(
@@ -536,7 +538,7 @@ def main():
         help=f"how each image is made square before reading. {framings}. Default: the release's (config.json)",
     )
     args = parser.parse_args()
-    release = Release(args.release, head=args.head, trunk=args.trunk, framing=args.framing)
+    release = Release(args.release, head=args.head, trunk=args.trunk, threads=args.threads, framing=args.framing)
     head = release.head
     if args.backoff and args.taxa:
         parser.error("--backoff thresholds were set on the whole head; they do not apply to the probabilities of a --taxa list")
