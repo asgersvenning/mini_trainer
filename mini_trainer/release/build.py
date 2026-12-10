@@ -20,6 +20,7 @@ import copy
 import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -169,6 +170,57 @@ class ReleaseGraph(nn.Module):
         return (embedding, *(outputs if isinstance(outputs, (list, tuple)) else [outputs]))
 
 
+TRACE_KEYS = frozenset({"pkg.torch.onnx.stack_trace"})  # node metadata: Python stack traces, the exporting machine's paths
+
+
+def _onnx_items(proto) -> list:
+    """Every node, graph input, output and value_info of an ONNX model, subgraphs and functions included."""
+    graphs, node_lists, items = [proto.graph], [function.node for function in proto.functions], []
+    while graphs or node_lists:
+        if graphs:
+            graph = graphs.pop()
+            items += [*graph.input, *graph.output, *graph.value_info]
+            node_lists.append(graph.node)
+        nodes = node_lists.pop()
+        items += nodes
+        for node in nodes:  # subgraphs of control-flow nodes (If, Loop, Scan)
+            for attribute in node.attribute:
+                if attribute.HasField("g"):
+                    graphs.append(attribute.g)
+                graphs.extend(attribute.graphs)
+    return items
+
+
+def strip_traces(proto) -> int:
+    """Remove the stack traces torch's ONNX exporter writes into each node's metadata; returns how many were removed.
+
+    They hold file paths of the machine that exported the model. Nothing else changes: outputs are bit-identical.
+    """
+    removed = 0
+    for item in _onnx_items(proto):
+        keep = [(entry.key, entry.value) for entry in item.metadata_props if entry.key not in TRACE_KEYS]
+        if len(keep) < len(item.metadata_props):
+            removed += len(item.metadata_props) - len(keep)
+            del item.metadata_props[:]
+            for key, value in keep:
+                item.metadata_props.add(key=key, value=value)
+    return removed
+
+
+def strip_onnx_file(path: str | Path) -> int:
+    """:func:`strip_traces` on an ONNX file, rewritten only when it had traces, as a new file (hard links keep the old)."""
+    import onnx
+
+    path = Path(path)
+    proto = onnx.load(str(path), load_external_data=False)
+    removed = strip_traces(proto)
+    if removed:
+        temporary = path.with_name(path.name + ".tmp")
+        onnx.save(proto, str(temporary))  # external weights, if any, stay where they are
+        os.replace(temporary, path)
+    return removed
+
+
 def export_graph(graph: ReleaseGraph, read_size: int, path: Path, names: list[str]) -> list[str]:
     """Dynamo ONNX export with a dynamic batch; returns the written file names.
 
@@ -192,10 +244,12 @@ def export_graph(graph: ReleaseGraph, read_size: int, path: Path, names: list[st
             external_data=True,
         )
     data = path.with_name(path.name + ".data")
-    if data.exists() and data.stat().st_size < SINGLE_FILE_LIMIT:
-        proto = onnx.load(str(path))  # reads the external weights
+    merge = data.exists() and data.stat().st_size < SINGLE_FILE_LIMIT
+    proto = onnx.load(str(path), load_external_data=merge)  # merge: read the external weights into the graph file
+    strip_traces(proto)
+    if merge:
         data.unlink()
-        onnx.save(proto, str(path))
+    onnx.save(proto, str(path))
     onnx.checker.check_model(str(path))
     return [p.name for p in (path, data) if p.exists()]
 

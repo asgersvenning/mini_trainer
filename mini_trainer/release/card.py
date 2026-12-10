@@ -3,18 +3,19 @@
 The card is generated from the release itself (files, sizes, preprocessing, heads, verification) and
 from a small JSON file the model's owner writes: title, summary, licence, training, results with their
 sources, limitations, references, citation, an optional diagram of the prediction pipeline, a note on a head's back-off
-thresholds (``backoff``). The
-licence is never guessed: without one the folder is reported as not ready. :func:`package_hf` ends with the
-one command that would upload the folder.
+thresholds (``backoff``), and words no packaged file may contain (``forbid``, e.g. a project's name; ``/home/``
+and the home folder are always forbidden). The licence is never guessed: without one the folder is reported as not
+ready. :func:`package_hf` ends with the one command that would upload the folder.
 """
 
 import json
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from .build import write_config
+from .build import strip_onnx_file, write_config
 from .standalone import FRAMINGS
 
 REQUIRED = ("title", "summary", "license")
@@ -88,7 +89,7 @@ def model_card(config: dict, verification: dict, card: dict, folder: str | Path 
             worst = min(r["top1_agreement"] for r in art["ranks"].values())
             dmax = max(r["max_abs_logit_diff"] for r in art["ranks"].values())
             checks.append(f"| `{name}` | {worst:.2%} | {dmax:.1e} | {art['embedding_cosine_min']:.5f} |")
-    results = [f"- {r['claim']} (source: {r['source']})" for r in card.get("results", [])]
+    results = [f"- {r['claim']}" + (f" (source: {r['source']})" if r.get("source") else "") for r in card.get("results", [])]
     quick_start = [
         "## Quick start",
         "",
@@ -243,8 +244,53 @@ def check_predict_runs(folder: Path, image: str) -> str | None:
     return None if done.returncode == 0 else (done.stderr or done.stdout).strip()[-500:]
 
 
+def searchable(path: Path) -> bytes:
+    """The bytes of a packaged file that can hold text: all, but a safetensors file's header only, an ONNX graph
+    without its tensor data, nothing of ``.onnx.data`` (weights could match a short word by chance)."""
+    if path.name.endswith(".onnx.data"):
+        return b""
+    with path.open("rb") as handle:
+        if path.suffix == ".safetensors":
+            return handle.read(int.from_bytes(handle.read(8), "little"))
+        if path.suffix != ".onnx":
+            return handle.read()
+    import onnx
+
+    proto = onnx.load(str(path), load_external_data=False)
+    graphs = [proto.graph]
+    while graphs:
+        graph = graphs.pop()
+        tensors = list(graph.initializer)
+        for node in graph.node:
+            for attribute in node.attribute:
+                tensors += [*([attribute.t] if attribute.HasField("t") else []), *attribute.tensors]
+                graphs += [*([attribute.g] if attribute.HasField("g") else []), *attribute.graphs]
+        for tensor in tensors:
+            for field in ("raw_data", "float_data", "int32_data", "int64_data", "double_data", "uint64_data"):
+                tensor.ClearField(field)
+    return proto.SerializeToString()
+
+
+def forbidden_text(folder: Path, paths, words) -> list[str]:
+    """One problem per packaged file that contains any of ``words`` (exact bytes), with the first match in context."""
+    pattern = re.compile(b"|".join(re.escape(word.encode()) for word in words))
+    problems = []
+    for path in paths:
+        data = searchable(folder / path)
+        found = [match.group().decode() for match in pattern.finditer(data)]
+        if found:
+            first = pattern.search(data).start()
+            context = data[max(0, first - 40) : first + 40].decode("utf-8", "backslashreplace")
+            counts = ", ".join(f"{word!r} x{found.count(word)}" for word in dict.fromkeys(found))
+            problems.append(f"{path} contains {counts}, e.g. ...{context!r}...")
+    return problems
+
+
 def package_hf(release, repo_id: str, card: dict, example_image: str | None = None, checks: list[dict] | None = None) -> list[str]:
     """Write ``README.md`` and ``predict.py`` into the release, check it, print the upload command.
+
+    ONNX graphs lose torch's stack traces (:func:`~mini_trainer.release.build.strip_onnx_file`); no packaged file may
+    then contain ``/home/``, the home folder or a word of the card's ``forbid`` list.
 
     ``checks`` are further checks of the shipped ``predict.py`` (``description``, ``images``, ``framing``,
     ``top1_agreement``, ``max_abs_diff``, optional ``quantity`` (default ``logits``) and ``note``), kept in
@@ -271,6 +317,9 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     for name in [*card.get("license_files", []), *([card["pipeline_image"]] if card.get("pipeline_image") else [])]:
         shutil.copyfile(name, folder / Path(name).name)
     shutil.copyfile(Path(__file__).with_name("standalone.py"), folder / "predict.py")
+    for path in sorted(folder.rglob("*.onnx")):  # releases exported before export stripped them
+        if removed := strip_onnx_file(path):
+            print(f"{path.name}: removed {removed:,} stack traces (paths of the exporting machine)")
     write_config(folder, config)  # file hashes now include predict.py and any licence files
     (folder / "README.md").write_text(model_card(config, verification, card, folder))
     write_config(folder, config)
@@ -284,6 +333,8 @@ def package_hf(release, repo_id: str, card: dict, example_image: str | None = No
     caches = sorted(path for path in config["files"] if "__pycache__/" in path or path.endswith(".pyc"))
     problems += [f"bytecode cache in the release (importing predict.py from it writes one; use python -B): {path}" for path in caches]
     problems += [f"missing file: {path}" for path in missing]
+    words = list(dict.fromkeys(["/home/", str(Path.home()), *card.get("forbid", [])]))
+    problems += forbidden_text(folder, [p for p in [*config["files"], "config.json"] if p not in missing], words)
     image = example_image or next((p for p in local_examples if Path(p).is_file()), None)
     failure = check_predict_runs(folder, image) if image else "no example image to run it on: pass --example-image"
     if failure:

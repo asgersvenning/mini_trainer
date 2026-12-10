@@ -120,10 +120,16 @@ JSON written by the model's owner:
 ```json
 {"title": "...", "summary": "...", "license": "other", "license_name": "...", "license_link": "LICENSE.md",
  "license_files": ["path/to/LICENSE.md"], "license_section": "...", "base_model": "...", "tags": ["..."],
- "training": "...", "results": [{"claim": "...", "source": "where the number is recorded"}],
+ "training": "...", "results": [{"claim": "...", "source": "optional: where the number is recorded"}],
  "limitations": ["..."], "references": "- ...", "citation": "@misc{...}", "sections_file": "path/to/guide.md",
- "pipeline_diagram": "image\n  |\n  v\ntrunk ..."}
+ "pipeline_diagram": "image\n  |\n  v\ntrunk ...", "forbid": ["internal-project-name"]}
 ```
+
+Nothing of the exporting machine may ship. `export` removes the Python stack traces torch's ONNX exporter writes
+into every node (metadata key `pkg.torch.onnx.stack_trace`, full of local file paths); `package-hf` removes any left
+in an older release (rewriting the file, so hard links to it elsewhere keep the original) and then reports the folder
+as not ready when a packaged file contains `/home/`, the home folder or a word of `forbid` (exact, case-sensitive;
+weights are not searched: safetensors headers, ONNX graphs without tensor data, all other files in full).
 
 `pipeline_image` (optional, an image file, e.g. SVG) is copied into the folder and opens "How the model is split";
 `pipeline_diagram` (optional, plain text) follows it as a text block; `references`

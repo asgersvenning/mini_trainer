@@ -136,6 +136,26 @@ def test_package_hf_is_ready_only_with_a_licence(checkpoint, release):
     assert "## Verification" in (release / "README.md").read_text()
 
 
+def test_package_hf_strips_traces_and_rejects_forbidden_words(checkpoint, release, tmp_path):
+    import shutil
+
+    import onnx
+
+    from mini_trainer.release.card import searchable
+
+    weights, images = checkpoint
+    folder = shutil.copytree(release, tmp_path / "release")
+    proto = onnx.load(str(folder / "trunk.onnx"))  # as torch's exporter writes them, in a release exported before
+    proto.graph.node[0].metadata_props.add(key="pkg.torch.onnx.stack_trace", value='File "/home/someone/project/x.py"')
+    onnx.save(proto, str(folder / "trunk.onnx"))
+    verify_release(folder, weights, images, timing=False)
+    card = {"title": "Tiny", "summary": "From the hush project.", "license": "mit", "forbid": ["hush"]}
+    problems = package_hf(folder, "user/tiny", card, example_image=str(images[0]))
+    assert len(problems) == 1 and problems[0].startswith("README.md contains 'hush' x1")
+    assert b"stack_trace" not in searchable(folder / "trunk.onnx")
+    assert package_hf(folder, "user/tiny", {**card, "summary": "A test release."}, example_image=str(images[0])) == []
+
+
 def test_standalone_does_not_import_mini_trainer():
     tree = ast.parse(Path(standalone.__file__).read_text())
     modules = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
